@@ -43,6 +43,6 @@ hermes plugins disable interactive-ai-touchabar
 - The optional Control Strip button depends on private macOS APIs and needs a physical Touch Bar Mac. The menu bar works independently.
 - Only local session metadata is stored, including the project folder name, model, phase, timestamps, session ID, and host app when available. The app writes to `~/Library/Application Support/InteractiveAITouchabar` and never sends data over the network.
 
-With Swift 6 installed, run `swift test --disable-xctest` to verify hook parsing, model changes, session priority, and the on-disk state format. Use `dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar status` to inspect the current metadata.
+Run `./scripts/test.sh` to verify hook parsing, model changes, session priority, and the on-disk state format. Use `dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar status` to inspect the current metadata.
 
 Inspired by [touchbar-claude](https://github.com/nokzon/touchbar-claude). The Touch Bar bridge attribution is in [NOTICE](NOTICE).

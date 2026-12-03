@@ -11,7 +11,7 @@ mkdir -p dist
 staging=$(mktemp -d "$PWD/dist/.build.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
 app="$staging/$name.app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin_dir/$name" "$app/Contents/MacOS/$name"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -30,8 +30,11 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
-cp NOTICE "$app/Contents/"
+cp NOTICE "$app/Contents/Resources/"
 codesign --force --sign - "$app"
 if [[ -d "$target" ]]; then mv "$target" "$staging/previous.app"; fi
 mv "$app" "$target"
+# Finder or cloud storage can attach metadata when moving a newly signed bundle.
+xattr -d com.apple.FinderInfo "$target" 2>/dev/null || true
+codesign --verify --strict "$target"
 printf '\nBuilt %s\n' "$target"

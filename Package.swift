@@ -6,7 +6,6 @@ let package = Package(
     platforms: [.macOS(.v13)],
     products: [.executable(name: "InteractiveAITouchabar", targets: ["InteractiveAITouchabar"])],
     targets: [
-        .executableTarget(name: "InteractiveAITouchabar"),
-        .testTarget(name: "InteractiveAITouchabarTests", dependencies: ["InteractiveAITouchabar"])
+        .executableTarget(name: "InteractiveAITouchabar")
     ]
 )
