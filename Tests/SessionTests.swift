@@ -13,7 +13,10 @@ struct SessionTests {
         tests.testCompletedSessionSurvivesExitButExpires()
         try tests.testClaudeReplyFallbackReadsModelOnly()
         tests.testDemoShowsTwoModelsThenApproval()
-        print("9 session tests passed.")
+        try tests.testClaudeUsageTracksTheContextAndQuotas()
+        try tests.testCodexReadsUsageFromItsRollout()
+        try tests.testHermesUsesReportedModelAndDropsContextOnSwitch()
+        print("12 session tests passed.")
     }
 
     private func require<T>(_ value: T?, line: UInt = #line) throws -> T {
@@ -141,5 +144,71 @@ struct SessionTests {
         let focus = steps.map { SessionLedger.focus($0.sessions, pin: DemoScenario.pinnedSession) }
         precondition(focus.map { ModelMark($0?.model).shortName } == ["DS", "S", "GPT"])
         precondition(focus.last.flatMap { $0 }?.phase == .waiting)
+    }
+
+    private func testClaudeUsageTracksTheContextAndQuotas() throws {
+        let data: [String: Any] = [
+            "context_window": [
+                "context_window_size": 200_000,
+                "total_input_tokens": 570_000, "total_output_tokens": 30_000,
+                "current_usage": ["input_tokens": 4000, "cache_creation_input_tokens": 8000, "cache_read_input_tokens": 3000]
+            ],
+            "rate_limits": [
+                "five_hour": ["used_percentage": 32.5, "resets_at": time.timeIntervalSince1970 + 240],
+                "seven_day": ["used_percentage": 10, "resets_at": time.timeIntervalSince1970 + 11000]
+            ]
+        ]
+        let usage = ReportedUsage.claude(data)
+        precondition(usage.context?.remaining == 185_000)
+        precondition(usage.sessionTokens == 600_000)
+        precondition(usage.activeLimits(at: time).count == 2)
+        precondition(usage.activeLimits(at: time.addingTimeInterval(250)).first?.windowMinutes == 10080)
+        precondition(ModelMark("anthropic/claude-sonnet-4-6").logo == "claude")
+    }
+
+    private func testCodexReadsUsageFromItsRollout() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let body = """
+        {"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":128000,"last_token_usage":{"total_tokens":12800},"total_token_usage":{"total_tokens":250000}},"rate_limits":{"primary":{"used_percent":26.0,"window_minutes":300,"resets_at":1800010000}}}}
+        {"type":"event_msg","payload":{"type":"agent_message","message":"ignored by the hook"}}
+        """
+        try body.write(to: file, atomically: true, encoding: .utf8)
+        let usage = try require(Hooks.latestCodexUsage(at: file))
+        precondition(usage.context?.remaining == 115_200)
+        precondition(usage.sessionTokens == 250_000)
+        precondition(usage.limits?.first?.remaining == "74% left")
+    }
+
+    private func testHermesUsesReportedModelAndDropsContextOnSwitch() throws {
+        var ledger = SessionLedger()
+        ledger.apply(SessionEvent(harness: .hermes, sessionID: "one", change: .phase(.working),
+                                  model: "deepseek-v4", usage: UsageStats(context: ContextStats(used: 2000, capacity: 64_000)),
+                                  time: time))
+        let start = try require(Hooks.event(.hermes, [
+            "session_id": "one", "hook_event_name": "pre_api_request", "model": "gpt-6.2-astra"
+        ], environment: [:], time: time.addingTimeInterval(1)))
+        ledger.apply(start)
+        precondition(ledger.visible(at: time.addingTimeInterval(1)).first?.usage?.context == nil)
+
+        var estimate = start
+        estimate.time = time.addingTimeInterval(1.5)
+        estimate.usage = ReportedUsage.hermes(["estimated_input_tokens": 1000])
+        ledger.apply(estimate)
+        precondition(ledger.visible(at: time.addingTimeInterval(2)).first?.usage?.context?.estimated == true)
+
+        let reply = try require(Hooks.event(.hermes, [
+            "session_id": "one", "hook_event_name": "post_api_request", "model": "openai/gpt-6.2-astra",
+            "context_window": 192_000, "usage": ["prompt_tokens": 1200, "total_tokens": 1800]
+        ], environment: [:], time: time.addingTimeInterval(2)))
+        ledger.apply(reply)
+        let session = try require(ledger.visible(at: time.addingTimeInterval(3)).first)
+        precondition(session.harness == .hermes)
+        precondition(session.model == "openai/gpt-6.2-astra")
+        precondition(ModelMark(session.model).logo == "openai")
+        precondition(session.usage?.context?.remaining == 190_800)
+        precondition(session.usage?.context?.estimated == false)
+        precondition(session.usage?.requestTokens == 1800)
+        precondition(session.elapsed(at: time.addingTimeInterval(3)) == 3)
     }
 }

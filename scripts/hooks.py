@@ -22,6 +22,7 @@ EVENTS = {
         "SessionStart": None,
         "UserPromptSubmit": None,
         "PreModelRequest": None,
+        "PostModelRequest": None,
         "PermissionRequest": None,
         "PostToolUse": None,
         "Stop": None,

@@ -53,7 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = NSHostingController(rootView: SessionPanel(state: state))
 
         state.onChange = { [weak self] in self?.render() }
-        touchBar.onTap = { [weak self] in
+        touchBar.onOpen = { [weak self] in
             guard let self else { return }
             if let session = state.focus, session.destination != nil, !state.demo {
                 state.open(session)
@@ -61,11 +61,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 togglePopover()
             }
         }
-        touchBar.onHold = { [weak self] in self?.showPopover() }
+        touchBar.onFallback = { [weak self] in self?.showPopover() }
         state.refresh()
         render()
 
-        let timer = Timer(timeInterval: 0.7, repeats: true) { [weak self] _ in self?.state.refresh() }
+        let timer = Timer(timeInterval: 0.7, repeats: true) { [weak self] _ in
+            self?.state.refresh()
+            self?.touchBar.tick()
+        }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
         if state.demo { DispatchQueue.main.async { [weak self] in self?.showPopover() } }
@@ -89,15 +92,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = status.button else { return }
         let focus = state.focus
         let mark = ModelMark(focus?.model)
-        button.title = focus.map { mark.shortName + " " + $0.phase.indicator } ?? "AI"
-        if state.attentionCount > 1 { button.title += String(state.attentionCount) }
+        let logo = ModelLogo.menuImage(for: mark)
+        button.image = logo
+        button.imagePosition = .imageLeft
+        if state.demo {
+            button.title = "Demo"
+        } else {
+            let stateSuffix = focus?.phase.indicator ?? ""
+            button.title = logo == nil ? ([mark.shortName, stateSuffix].filter { !$0.isEmpty }.joined(separator: " ")) : stateSuffix
+            if state.attentionCount > 1 { button.title += String(state.attentionCount) }
+        }
         let description = focus.map { "\($0.modelName), \($0.phase.label), \($0.title)" } ?? "No active AI sessions"
-        button.toolTip = description
+        button.toolTip = state.demo ? "Demo · " + description : description
         button.setAccessibilityValue(description)
 
         if state.showTouchBar {
             if touchBar.setVisible(true) {
-                touchBar.update(session: focus, attention: state.attentionCount)
+                touchBar.update(session: focus, attention: state.attentionCount, demo: state.demo)
             } else {
                 state.setTouchBarUnavailable()
             }
@@ -219,8 +230,13 @@ struct SessionPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .font(.callout)
                     .padding(.bottom, 4)
+                Link("Connect your terminal agents", destination: URL(string: "https://github.com/XiaokLin/InteractiveAITouchabar#connect-your-agents")!)
+                    .font(.callout)
             } else {
-                if let focus = state.focus { row(focus, focused: true) }
+                if let focus = state.focus {
+                    row(focus, focused: true)
+                    metrics(focus)
+                }
                 let others = state.sessions.filter { $0.id != state.focus?.id }
                 if !others.isEmpty {
                     ScrollView {
@@ -239,9 +255,9 @@ struct SessionPanel: View {
                 Button(state.demo ? "Exit demo" : "Try demo", action: state.toggleDemo)
                 if state.demo { Button("Next example", action: state.advanceDemo) }
                 Spacer()
+                Toggle("Touch Bar", isOn: Binding(get: { state.showTouchBar }, set: { _ in state.toggleTouchBar() }))
+                    .toggleStyle(.switch)
                 Menu {
-                    Toggle("Touch Bar", isOn: Binding(get: { state.showTouchBar }, set: { _ in state.toggleTouchBar() }))
-                    Divider()
                     Button("Quit Interactive AI Touchbar") { NSApplication.shared.terminate(nil) }
                 } label: {
                     Image(systemName: "gearshape").accessibilityLabel("Settings")
@@ -269,12 +285,18 @@ struct SessionPanel: View {
     private func row(_ session: Session, focused: Bool) -> some View {
         let mark = ModelMark(session.model)
         return HStack(spacing: 10) {
-            Text(mark.shortName)
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                .foregroundStyle(session.phase.tint)
-                .frame(width: 36, height: 36)
-                .background(session.phase.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
-                .accessibilityHidden(true)
+            Group {
+                if let logo = ModelLogo.image(for: mark) {
+                    Image(nsImage: logo).resizable().scaledToFit().frame(width: 20, height: 20)
+                } else {
+                    Text(mark.shortName)
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                }
+            }
+            .frame(width: 36, height: 36)
+            .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 9))
+            .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(session.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 Text(session.modelName + " · " + session.harness.name)
@@ -296,6 +318,44 @@ struct SessionPanel: View {
         }
         .padding(8)
         .background(focused ? Color.primary.opacity(0.055) : .clear, in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func metrics(_ session: Session) -> some View {
+        TimelineView(.periodic(from: .now, by: 2)) { timeline in
+            let context = session.usage?.context
+            let limits = session.usage?.activeLimits(at: timeline.date) ?? []
+            Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 8) {
+                GridRow {
+                    metric("Context window", value: context?.display ?? "Unavailable",
+                           detail: context?.remainingLabel.map { $0.replacingOccurrences(of: " left", with: " tokens left") })
+                    metric("Session time", value: compactDuration(session.elapsed(at: timeline.date)),
+                           detail: session.usage?.sessionTokens.map { compactTokens($0) + " session tokens" }
+                               ?? session.usage?.requestTokens.map { compactTokens($0) + " last request" })
+                }
+                GridRow {
+                    if let first = limits.first {
+                        metric(first.label, value: first.remaining, detail: first.resetDescription(at: timeline.date))
+                        if limits.count > 1 {
+                            let second = limits[1]
+                            metric(second.label, value: second.remaining, detail: second.resetDescription(at: timeline.date))
+                        }
+                    } else {
+                        metric("Plan limits", value: "Unavailable")
+                    }
+                }
+            }
+        }
+    }
+
+    private func metric(_ title: String, value: String, detail: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.system(.callout, design: .monospaced).weight(.semibold))
+            if let detail { Text(detail).font(.caption2).foregroundStyle(.secondary) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func icon(for phase: Phase) -> String {

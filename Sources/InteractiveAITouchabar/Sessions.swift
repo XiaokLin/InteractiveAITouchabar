@@ -83,6 +83,7 @@ struct SessionEvent {
     var model: String? = nil
     var project: String? = nil
     var destination: Destination? = nil
+    var usage: UsageStats? = nil
     var time = Date()
 
     var key: String { harness.rawValue + ":" + sessionID }
@@ -97,6 +98,13 @@ struct Session: Codable, Equatable, Identifiable {
     var model: String?
     var project: String?
     var destination: Destination?
+    var usage: UsageStats? = nil
+    var startedAt: Date? = nil
+    var endedAt: Date? = nil
+
+    func elapsed(at now: Date) -> TimeInterval {
+        max(0, (endedAt ?? now).timeIntervalSince(startedAt ?? phaseSince))
+    }
 
     var title: String { project ?? harness.name }
     var modelName: String { model ?? "Model unavailable" }
@@ -106,6 +114,16 @@ struct ModelMark {
     let shortName: String
     let family: String
 
+    var logo: String? {
+        switch family {
+        case "GPT": "openai"
+        case "Opus", "Sonnet", "Haiku", "Fable", "Mythos", "Claude": "claude"
+        case "DeepSeek": "deepseek"
+        case "Gemini": "gemini"
+        default: nil
+        }
+    }
+
     init(_ model: String?) {
         guard let model else {
             (shortName, family) = ("AI", "Unknown model")
@@ -114,7 +132,8 @@ struct ModelMark {
         let words = model.lowercased().split { !$0.isLetter && !$0.isNumber }
         let known: [(String, String, String)] = [
             ("opus", "O", "Opus"), ("sonnet", "S", "Sonnet"), ("haiku", "H", "Haiku"),
-            ("fable", "F", "Fable"), ("mythos", "M", "Mythos"), ("gpt", "GPT", "GPT"),
+            ("fable", "F", "Fable"), ("mythos", "M", "Mythos"), ("claude", "C", "Claude"),
+            ("gpt", "GPT", "GPT"), ("openai", "GPT", "GPT"),
             ("codex", "GPT", "GPT"), ("gemini", "Ge", "Gemini"),
             ("deepseek", "DS", "DeepSeek"), ("qwen", "Q", "Qwen"),
             ("llama", "L", "Llama"), ("mistral", "Mi", "Mistral"),
@@ -142,8 +161,18 @@ struct SessionLedger: Codable {
         }
         guard old.map({ event.time >= $0.updated }) ?? true else { return }
 
+        let modelChanged = old?.model.flatMap { oldModel in
+            event.model.map { $0.lowercased().split(separator: "/").last != oldModel.lowercased().split(separator: "/").last }
+        } ?? false
+        let usage = (old?.usage ?? UsageStats()).merging(event.usage, modelChanged: modelChanged)
         if event.change == .end {
-            if old?.phase.isFinished != true { sessions.removeValue(forKey: event.key) }
+            if var finished = old, finished.phase.isFinished {
+                finished.endedAt = event.time
+                finished.usage = usage.isEmpty ? nil : usage
+                sessions[event.key] = finished
+            } else {
+                sessions.removeValue(forKey: event.key)
+            }
             closed[event.key] = event.time
             return
         }
@@ -156,7 +185,9 @@ struct SessionLedger: Codable {
             updated: event.time,
             model: event.model ?? old?.model,
             project: event.project ?? old?.project,
-            destination: event.destination ?? old?.destination
+            destination: event.destination ?? old?.destination,
+            usage: usage.isEmpty ? nil : usage,
+            startedAt: old?.endedAt == nil ? old?.startedAt ?? old?.phaseSince ?? event.time : event.time
         )
     }
 
@@ -224,6 +255,7 @@ enum DemoScenario: Int {
     case deepSeek, sonnet, approval
 
     static let pinnedSession = "demo:hermes"
+    private static let startedAt = Date().addingTimeInterval(-420)
 
     var next: DemoScenario {
         switch self {
@@ -234,15 +266,23 @@ enum DemoScenario: Int {
     }
 
     var sessions: [Session] {
-        let time = Date(timeIntervalSince1970: 1_800_000_000 + Double(rawValue))
+        let time = Self.startedAt.addingTimeInterval(Double(rawValue))
         return [
             Session(id: "demo:codex", harness: .codex, phase: self == .approval ? .waiting : .working,
-                    phaseSince: time, updated: time, model: "gpt-6.1-sol", project: "Website", destination: nil),
+                    phaseSince: time, updated: time, model: "gpt-6.1-sol", project: "Website", destination: nil,
+                    usage: UsageStats(context: ContextStats(used: 58_200, capacity: 272_000), sessionTokens: 296_000,
+                                      limits: [
+                                        UsageLimit(windowMinutes: 300, usedPercent: 24, resetsAt: time.addingTimeInterval(7200)),
+                                        UsageLimit(windowMinutes: 10080, usedPercent: 39, resetsAt: time.addingTimeInterval(259_200))
+                                      ]),
+                    startedAt: Self.startedAt),
             Session(id: "demo:claude", harness: .claude, phase: .done,
                     phaseSince: time, updated: time, model: "claude-opus-5-5", project: "API", destination: nil),
             Session(id: Self.pinnedSession, harness: .hermes, phase: .working,
                     phaseSince: time, updated: time, model: self == .deepSeek ? "deepseek-v4" : "claude-sonnet-5",
-                    project: "Research", destination: nil)
+                    project: "Research", destination: nil,
+                    usage: UsageStats(context: ContextStats(used: 27_400, capacity: 128_000), requestTokens: 28_032),
+                    startedAt: Self.startedAt)
         ]
     }
 }

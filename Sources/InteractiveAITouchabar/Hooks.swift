@@ -15,6 +15,10 @@ enum Hooks {
            let path = fields["transcript_path"] as? String {
             event.model = latestClaudeReplyModel(at: URL(fileURLWithPath: path))
         }
+        if harness == .codex, let path = fields["transcript_path"] as? String,
+           ["PostModelRequest", "Stop", "SessionEnd"].contains(fields["hook_event_name"] as? String ?? "") {
+            event.usage = latestCodexUsage(at: URL(fileURLWithPath: path))
+        }
         try? SessionStore().record(event)
     }
 
@@ -33,9 +37,13 @@ enum Hooks {
              (.codex, "PostToolUse"), (.claude, "PostToolUse"), (.claude, "PostToolUseFailure"),
              (.hermes, "pre_llm_call"):
             change = .phase(.working)
-        case (.codex, "PreModelRequest"):
+        case (.codex, "PreModelRequest"), (.codex, "PostModelRequest"):
             if let agent = fields["agent_type"] as? String, !["root", "main"].contains(agent) { return nil }
+            change = name == "PreModelRequest" ? .phase(.working) : .updateModel
+        case (.hermes, "pre_api_request"):
             change = .phase(.working)
+        case (.hermes, "post_api_request"):
+            change = .updateModel
         case (.codex, "PermissionRequest"), (.claude, "PermissionRequest"):
             change = .phase(.waiting)
         case (.claude, "Notification"):
@@ -63,38 +71,58 @@ enum Hooks {
 
         let model = modelID(fields[name == "PostModelSwitch" ? "to_model" : "model"])
         if name == "StatusLine", model == nil { return nil }
+        let usage: UsageStats?
+        switch (harness, name) {
+        case (.claude, "StatusLine"): usage = ReportedUsage.claude(fields)
+        case (.hermes, "pre_api_request"), (.hermes, "post_api_request"): usage = ReportedUsage.hermes(fields)
+        default: usage = nil
+        }
         let project = (fields["cwd"] as? String)
             .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).lastPathComponent }
             .map { String($0.filter { !$0.isNewline && !$0.isASCIIControl }.prefix(80)) }
             .flatMap { $0.isEmpty ? nil : $0 }
         return SessionEvent(
             harness: harness, sessionID: id, change: change, model: model, project: project,
-            destination: destination(for: harness, id: id, environment: environment), time: time
+            destination: destination(for: harness, id: id, environment: environment),
+            usage: usage, time: time
         )
     }
 
-    // Claude's non-interactive runs can omit the model on startup. Inspect a
-    // bounded tail of the reported transcript and retain only the model ID.
+    // Inspect a bounded tail of the transcript and retain only the model ID.
     static func latestClaudeReplyModel(at file: URL) -> String? {
+        lastLogValue(at: file) { entry in
+            guard entry["type"] as? String == "assistant", entry["isSidechain"] as? Bool != true,
+                  let message = entry["message"] as? [String: Any] else { return nil }
+            return modelID(message["model"])
+        }
+    }
+
+    static func latestCodexUsage(at file: URL) -> UsageStats? {
+        lastLogValue(at: file) { entry in
+            guard entry["type"] as? String == "event_msg",
+                  let payload = entry["payload"] as? [String: Any],
+                  payload["type"] as? String == "token_count" else { return nil }
+            let usage = ReportedUsage.codex(payload)
+            return usage.isEmpty ? nil : usage
+        }
+    }
+
+    private static func lastLogValue<T>(at file: URL, parse: ([String: Any]) -> T?) -> T? {
         guard file.pathExtension == "jsonl",
               let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
               attributes[.type] as? FileAttributeType == .typeRegular,
               let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
         guard let end = try? handle.seekToEnd() else { return nil }
-        let limit: UInt64 = 256 * 1024
+        let limit: UInt64 = 512 * 1024
         let start = end > limit ? end - limit : 0
         do {
             try handle.seek(toOffset: start)
             let data = try handle.read(upToCount: Int(limit)) ?? Data()
             let lines = data.split(separator: 10)
             for line in lines.dropFirst(start == 0 ? 0 : 1).reversed() {
-                guard let entry = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
-                      entry["type"] as? String == "assistant",
-                      entry["isSidechain"] as? Bool != true,
-                      let message = entry["message"] as? [String: Any],
-                      let model = modelID(message["model"]) else { continue }
-                return model
+                if let entry = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                   let value = parse(entry) { return value }
             }
         } catch {
             return nil

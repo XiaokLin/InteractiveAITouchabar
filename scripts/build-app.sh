@@ -24,8 +24,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>Interactive AI Touchbar</string>
     <key>CFBundleExecutable</key><string>InteractiveAITouchabar</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.2.0</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
@@ -33,6 +33,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 cp -X NOTICE "$app/Contents/Resources/"
+mkdir -p "$app/Contents/Resources/Logos"
+cp -X Assets/Logos/*.png "$app/Contents/Resources/Logos/"
 codesign --force --sign - "$app"
 if [[ -L "$target" ]]; then
     printf 'Refusing to replace symlink %s\n' "$target" >&2
