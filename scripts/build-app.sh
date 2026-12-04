@@ -3,16 +3,18 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 name=InteractiveAITouchabar
-target="$PWD/dist/$name.app"
+output_dir="${IAT_BUILD_DIR:-$PWD/dist}"
+mkdir -p "$output_dir"
+output_dir=$(cd "$output_dir" && pwd -P)
+target="$output_dir/$name.app"
 swift build "$@" --configuration release --product "$name"
 bin_dir=$(swift build "$@" --configuration release --show-bin-path)
 
-mkdir -p dist
-staging=$(mktemp -d "$PWD/dist/.build.XXXXXX")
+staging=$(mktemp -d "$output_dir/.build.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
 app="$staging/$name.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$bin_dir/$name" "$app/Contents/MacOS/$name"
+cp -X "$bin_dir/$name" "$app/Contents/MacOS/$name"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -30,11 +32,25 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
-cp NOTICE "$app/Contents/Resources/"
+cp -X NOTICE "$app/Contents/Resources/"
 codesign --force --sign - "$app"
+if [[ -L "$target" ]]; then
+    printf 'Refusing to replace symlink %s\n' "$target" >&2
+    exit 1
+fi
 if [[ -d "$target" ]]; then mv "$target" "$staging/previous.app"; fi
-mv "$app" "$target"
-# Finder or cloud storage can attach metadata when moving a newly signed bundle.
-xattr -d com.apple.FinderInfo "$target" 2>/dev/null || true
-codesign --verify --strict "$target"
+publish() {
+    mv "$app" "$target" || return 1
+    # Finder or cloud storage can attach metadata when moving a newly signed bundle.
+    xattr -dr com.apple.FinderInfo "$target" 2>/dev/null || true
+    codesign --verify --strict "$target"
+}
+if ! publish; then
+    if [[ ! -d "$app" ]]; then mv "$target" "$staging/invalid.app"; fi
+    if [[ -d "$staging/previous.app" ]] && ! mv "$staging/previous.app" "$target"; then
+        trap - EXIT
+        printf 'Previous bundle kept at %s/previous.app\n' "$staging" >&2
+    fi
+    exit 1
+fi
 printf '\nBuilt %s\n' "$target"

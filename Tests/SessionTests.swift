@@ -10,7 +10,10 @@ struct SessionTests {
         tests.testClosedSessionRejectsLateEventsAndCanResume()
         try tests.testAdapterRecognizesCodexThreadAndNormalTerminalFromEnvironment()
         tests.testCodexSubagentRequestDoesNotTakeOverParentModel()
-        print("6 session tests passed.")
+        tests.testCompletedSessionSurvivesExitButExpires()
+        try tests.testClaudeReplyFallbackReadsModelOnly()
+        tests.testDemoShowsTwoModelsThenApproval()
+        print("9 session tests passed.")
     }
 
     private func require<T>(_ value: T?, line: UInt = #line) throws -> T {
@@ -101,5 +104,42 @@ struct SessionTests {
             "hook_event_name": "PreModelRequest", "session_id": "parent",
             "agent_id": "child", "agent_type": "explorer", "model": "gpt-6.1-luna"
         ], environment: [:]) == nil)
+    }
+
+    private func testCompletedSessionSurvivesExitButExpires() {
+        var ledger = SessionLedger()
+        ledger.apply(SessionEvent(harness: .claude, sessionID: "job", change: .phase(.done),
+                                  model: "claude-sonnet-4-6", time: time))
+        ledger.apply(SessionEvent(harness: .claude, sessionID: "job", change: .end,
+                                  time: time.addingTimeInterval(1)))
+        ledger.apply(SessionEvent(harness: .claude, sessionID: "job", change: .updateModel,
+                                  model: "claude-opus-4-8", time: time.addingTimeInterval(2)))
+        let session = ledger.visible(at: time.addingTimeInterval(3)).first
+        precondition(session?.phase == .done)
+        precondition(session?.model == "claude-sonnet-4-6")
+        precondition(ledger.visible(at: time.addingTimeInterval(3600)).isEmpty)
+    }
+
+    private func testClaudeReplyFallbackReadsModelOnly() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let content = String(repeating: "x", count: 300_000) + "\n" + """
+        {"type":"assistant","message":{"role":"assistant","model":"claude-opus-4-8"}}
+        {"type":"user","message":{"role":"user","model":"should-not-be-used"}}
+        {"type":"assistant","message":{"role":"assistant","model":"claude-sonnet-4-6"}}
+        {"type":"assistant","isSidechain":true,"message":{"role":"assistant","model":"claude-haiku-4-5"}}
+        {"type":"assistant","message":{"role":"assistant","model":"<synthetic>"}}
+        malformed line
+        """
+        try content.write(to: file, atomically: true, encoding: .utf8)
+        precondition(Hooks.latestClaudeReplyModel(at: file) == "claude-sonnet-4-6")
+    }
+
+    private func testDemoShowsTwoModelsThenApproval() {
+        let first = DemoScenario.deepSeek
+        let steps = [first, first.next, first.next.next]
+        let focus = steps.map { SessionLedger.focus($0.sessions, pin: DemoScenario.pinnedSession) }
+        precondition(focus.map { ModelMark($0?.model).shortName } == ["DS", "S", "GPT"])
+        precondition(focus.last.flatMap { $0 }?.phase == .waiting)
     }
 }

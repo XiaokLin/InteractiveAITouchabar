@@ -47,7 +47,7 @@ def config_home(variable, directory):
     return Path(os.environ.get(variable) or Path.home() / directory).expanduser()
 
 
-def command_is_ours(handler, harness):
+def command_is_ours(handler, hook_name):
     if not isinstance(handler, dict) or not isinstance(handler.get("command"), str):
         return False
     try:
@@ -57,7 +57,7 @@ def command_is_ours(handler, harness):
     return (
         len(command) == 3
         and command[0].endswith("/InteractiveAITouchabar.app/" + str(EXECUTABLE))
-        and command[1:] == ["hook", harness]
+        and command[1:] == ["hook", hook_name]
     )
 
 
@@ -80,7 +80,7 @@ def write_settings(path, settings, previous):
             temporary_path.unlink(missing_ok=True)
 
 
-def configure_hooks(path, harness, binary):
+def configure_hooks(path, harness, binary, claude_statusline=False):
     previous = path.read_bytes() if path.exists() else None
     if previous is None and binary is None:
         return
@@ -89,6 +89,18 @@ def configure_hooks(path, harness, binary):
         raise ValueError(f"Expected a JSON object and a hooks object in {path}.")
     events = dict(settings.get("hooks", {}))
     prior_settings = json.loads(previous) if previous is not None else {}
+    if harness == "claude":
+        ours = command_is_ours(settings.get("statusLine"), "claude-statusline")
+        if binary is None and ours:
+            settings.pop("statusLine")
+        elif binary is not None and (ours or claude_statusline):
+            if ours or "statusLine" not in settings:
+                settings["statusLine"] = {
+                    "type": "command",
+                    "command": shlex.join([str(binary), "hook", "claude-statusline"]),
+                }
+            else:
+                print("Kept your existing Claude status line.")
     for event, matcher in EVENTS[harness].items():
         groups = events.get(event, [])
         if not isinstance(groups, list):
@@ -152,7 +164,10 @@ def main():
     parser.add_argument("operation", choices=("install", "uninstall"))
     parser.add_argument("harness", choices=("codex", "claude", "hermes", "all"))
     parser.add_argument("--app", type=Path, default=DEFAULT_APP, help="path to the built .app bundle")
+    parser.add_argument("--claude-statusline", action="store_true", help="report Claude’s live model through an unused status line")
     args = parser.parse_args()
+    if args.claude_statusline and (args.operation != "install" or args.harness not in {"claude", "all"}):
+        parser.error("--claude-statusline applies to installing claude or all.")
     app = args.app.expanduser().resolve()
     binary = app / EXECUTABLE if args.operation == "install" else None
     if binary is not None and (app.name != DEFAULT_APP.name or not os.access(binary, os.X_OK)):
@@ -165,7 +180,10 @@ def main():
             elif harness == "codex":
                 configure_hooks(config_home("CODEX_HOME", ".codex") / "hooks.json", harness, binary)
             else:
-                configure_hooks(config_home("CLAUDE_CONFIG_DIR", ".claude") / "settings.json", harness, binary)
+                configure_hooks(
+                    config_home("CLAUDE_CONFIG_DIR", ".claude") / "settings.json",
+                    harness, binary, args.claude_statusline,
+                )
         except (OSError, ValueError) as error:
             parser.exit(1, f"{harness}: {error}\n")
 

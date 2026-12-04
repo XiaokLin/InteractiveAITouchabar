@@ -36,6 +36,10 @@ enum Phase: String, Codable, Equatable {
         }
     }
 
+    var isFinished: Bool {
+        self == .done || self == .interrupted || self == .failed
+    }
+
     var lifetime: TimeInterval {
         switch self {
         case .ready, .working, .waiting: 12 * 60 * 60
@@ -139,7 +143,7 @@ struct SessionLedger: Codable {
         guard old.map({ event.time >= $0.updated }) ?? true else { return }
 
         if event.change == .end {
-            sessions.removeValue(forKey: event.key)
+            if old?.phase.isFinished != true { sessions.removeValue(forKey: event.key) }
             closed[event.key] = event.time
             return
         }
@@ -213,5 +217,32 @@ struct SessionStore {
         ledger.apply(event)
         let data = try JSONEncoder().encode(ledger)
         try data.write(to: snapshot, options: .atomic)
+    }
+}
+
+enum DemoScenario: Int {
+    case deepSeek, sonnet, approval
+
+    static let pinnedSession = "demo:hermes"
+
+    var next: DemoScenario {
+        switch self {
+        case .deepSeek: .sonnet
+        case .sonnet: .approval
+        case .approval: .deepSeek
+        }
+    }
+
+    var sessions: [Session] {
+        let time = Date(timeIntervalSince1970: 1_800_000_000 + Double(rawValue))
+        return [
+            Session(id: "demo:codex", harness: .codex, phase: self == .approval ? .waiting : .working,
+                    phaseSince: time, updated: time, model: "gpt-6.1-sol", project: "Website", destination: nil),
+            Session(id: "demo:claude", harness: .claude, phase: .done,
+                    phaseSince: time, updated: time, model: "claude-opus-5-5", project: "API", destination: nil),
+            Session(id: Self.pinnedSession, harness: .hermes, phase: .working,
+                    phaseSince: time, updated: time, model: self == .deepSeek ? "deepseek-v4" : "claude-sonnet-5",
+                    project: "Research", destination: nil)
+        ]
     }
 }

@@ -1,11 +1,20 @@
 import Foundation
 
 enum Hooks {
-    static func receive(_ harness: Harness) {
+    static func receive(_ harness: Harness, statusLine: Bool = false) {
         let now = Date()
         let data = FileHandle.standardInput.readDataToEndOfFile()
-        guard let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let event = event(harness, fields, time: now) else { return }
+        guard var fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        if statusLine {
+            guard let model = fields["model"] as? [String: Any], let id = model["id"] as? String else { return }
+            fields["hook_event_name"] = "StatusLine"
+            fields["model"] = id
+        }
+        guard var event = event(harness, fields, time: now) else { return }
+        if harness == .claude, event.change == .phase(.done), event.model == nil,
+           let path = fields["transcript_path"] as? String {
+            event.model = latestClaudeReplyModel(at: URL(fileURLWithPath: path))
+        }
         try? SessionStore().record(event)
     }
 
@@ -44,7 +53,7 @@ enum Hooks {
             } else {
                 change = .phase(fields["completed"] as? Bool == true ? .done : .failed)
             }
-        case (.claude, "PostModelSwitch"):
+        case (.claude, "PostModelSwitch"), (.claude, "StatusLine"):
             change = .updateModel
         case (.codex, "SessionEnd"), (.claude, "SessionEnd"), (.hermes, "on_session_finalize"):
             change = .end
@@ -52,7 +61,8 @@ enum Hooks {
             return nil
         }
 
-        let model = token(fields[name == "PostModelSwitch" ? "to_model" : "model"], limit: 160, punctuation: "-_./:@+[]")
+        let model = modelID(fields[name == "PostModelSwitch" ? "to_model" : "model"])
+        if name == "StatusLine", model == nil { return nil }
         let project = (fields["cwd"] as? String)
             .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).lastPathComponent }
             .map { String($0.filter { !$0.isNewline && !$0.isASCIIControl }.prefix(80)) }
@@ -61,6 +71,39 @@ enum Hooks {
             harness: harness, sessionID: id, change: change, model: model, project: project,
             destination: destination(for: harness, id: id, environment: environment), time: time
         )
+    }
+
+    // Claude's non-interactive runs can omit the model on startup. Inspect a
+    // bounded tail of the reported transcript and retain only the model ID.
+    static func latestClaudeReplyModel(at file: URL) -> String? {
+        guard file.pathExtension == "jsonl",
+              let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        guard let end = try? handle.seekToEnd() else { return nil }
+        let limit: UInt64 = 256 * 1024
+        let start = end > limit ? end - limit : 0
+        do {
+            try handle.seek(toOffset: start)
+            let data = try handle.read(upToCount: Int(limit)) ?? Data()
+            let lines = data.split(separator: 10)
+            for line in lines.dropFirst(start == 0 ? 0 : 1).reversed() {
+                guard let entry = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                      entry["type"] as? String == "assistant",
+                      entry["isSidechain"] as? Bool != true,
+                      let message = entry["message"] as? [String: Any],
+                      let model = modelID(message["model"]) else { continue }
+                return model
+            }
+        } catch {
+            return nil
+        }
+        return nil
+    }
+
+    private static func modelID(_ raw: Any?) -> String? {
+        token(raw, limit: 160, punctuation: "-_./:@+[]")
     }
 
     private static func token(_ raw: Any?, limit: Int, punctuation: String) -> String? {

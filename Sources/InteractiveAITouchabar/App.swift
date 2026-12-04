@@ -6,7 +6,13 @@ enum InteractiveAITouchabar {
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments.first == "hook" {
-            if let name = arguments.dropFirst().first, let harness = Harness(rawValue: name) { Hooks.receive(harness) }
+            if let name = arguments.dropFirst().first {
+                if name == "claude-statusline" {
+                    Hooks.receive(.claude, statusLine: true)
+                } else if let harness = Harness(rawValue: name) {
+                    Hooks.receive(harness)
+                }
+            }
             return
         }
         if arguments.first == "status" {
@@ -126,21 +132,24 @@ extension Phase {
 
 final class AppState: ObservableObject {
     @Published private(set) var sessions: [Session] = []
-    @Published private(set) var pin = UserDefaults.standard.string(forKey: "pin")
+    @Published private(set) var pin: String?
     @Published private(set) var demo: Bool
     @Published private(set) var showTouchBar = UserDefaults.standard.bool(forKey: "showTouchBar")
     @Published private(set) var message: String?
     var onChange: (() -> Void)?
     private let store = SessionStore()
-    private var demoStep = 0
+    private var demoScenario = DemoScenario.deepSeek
 
-    init(demo: Bool) { self.demo = demo }
+    init(demo: Bool) {
+        self.demo = demo
+        pin = demo ? DemoScenario.pinnedSession : UserDefaults.standard.string(forKey: "pin")
+    }
 
     var focus: Session? { SessionLedger.focus(sessions, pin: pin) }
     var attentionCount: Int { sessions.filter { $0.phase == .waiting }.count }
 
     func refresh() {
-        let next = demo ? demoSessions() : store.load().visible()
+        let next = demo ? demoScenario.sessions : store.load().visible()
         guard sessions != next else { return }
         sessions = next
         onChange?()
@@ -154,14 +163,14 @@ final class AppState: ObservableObject {
 
     func toggleDemo() {
         demo.toggle()
-        demoStep = 0
-        pin = UserDefaults.standard.string(forKey: "pin")
+        demoScenario = .deepSeek
+        pin = demo ? DemoScenario.pinnedSession : UserDefaults.standard.string(forKey: "pin")
         message = nil
         refresh()
     }
 
     func advanceDemo() {
-        demoStep = (demoStep + 1) % 3
+        demoScenario = demoScenario.next
         refresh()
     }
 
@@ -193,19 +202,6 @@ final class AppState: ObservableObject {
                 message = "This session’s host app is no longer running."
             }
         }
-    }
-
-    private func demoSessions() -> [Session] {
-        let time = Date(timeIntervalSince1970: 1_800_000_000 + Double(demoStep))
-        return [
-            Session(id: "demo:codex", harness: .codex, phase: demoStep == 2 ? .waiting : .working,
-                    phaseSince: time, updated: time, model: "gpt-6.1-sol", project: "Website", destination: nil),
-            Session(id: "demo:claude", harness: .claude, phase: .done,
-                    phaseSince: time, updated: time, model: "claude-opus-5-5", project: "API", destination: nil),
-            Session(id: "demo:hermes", harness: .hermes, phase: demoStep == 0 ? .ready : .working,
-                    phaseSince: time, updated: time, model: demoStep == 0 ? "deepseek-v4" : "claude-sonnet-5",
-                    project: "Research", destination: nil)
-        ]
     }
 }
 
