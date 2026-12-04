@@ -1,6 +1,6 @@
 # InteractiveAITouchabar
 
-A macOS companion for Codex, Claude Code, and Hermes Agent. The menu bar and Touch Bar show the provider logo for the focused model and its state. Open it to see your sessions, pin one, or jump back to the thread or terminal. An optional Touch Bar button mirrors the focused session.
+A macOS companion for Codex, Claude Code, and Hermes Agent. The menu bar shows the provider logo for the focused model. On the Touch Bar, Claude and OpenAI models also have animated mascots. Open it to see your sessions, pin one, or jump back to the thread or terminal. An optional Touch Bar button mirrors the focused session.
 
 A run waiting for approval takes priority. A pin determines what appears when no session is waiting. For example, Hermes running GPT-6.2 Astra displays the OpenAI logo, with GPT-6.2 Astra as the model and Hermes as the harness.
 
@@ -15,7 +15,9 @@ cd InteractiveAITouchabar
 open dist/InteractiveAITouchabar.app --args --demo
 ```
 
-The demo shows sample sessions, starting with DeepSeek. **Next example** switches the logo to Claude and then shows a Codex approval taking priority. Enable **Touch Bar** from the menu bar panel. Tap the Touch Bar logo for the exact model, context used and remaining, session time, and the plan limits and reset times that the agent reports. Hold the logo or use **Open** to return to the agent. Choose **Exit demo** to show live sessions.
+Enable **Touch Bar** from the menu bar panel. The demo starts with the original Claude character hammering and then switches to the blue Codex character. **Next example** lets a Codex approval take priority. Real sessions use the reported model to select the character, including when Hermes runs Claude or GPT. The character blinks when idle, hammers while working, shrugs when it needs you, and celebrates when a run finishes.
+
+Tap the mascot to expand the Touch Bar and see the exact model, context used and remaining, elapsed time, and reported plan limits and resets. Hold the mascot or use **Open** to return to the agent. Enable **Expand Touch Bar during activity** in the gear menu to reveal the expanded bar when work or an approval begins. Choose **Exit demo** to show live sessions.
 
 If your checkout is in a synced folder that adds metadata to app bundles, set `IAT_BUILD_DIR` to a local directory and open the app from there. Pass that app path to the installer with `--app`.
 
@@ -62,4 +64,4 @@ Terminal sessions, local Codex desktop threads, and local sessions in the Claude
 
 Run `./scripts/test.sh` to verify hook parsing, model changes, session priority, and the on-disk state format. Use `dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar status` to inspect the current metadata.
 
-Inspired by [touchbar-claude](https://github.com/nokzon/touchbar-claude). The Touch Bar bridge attribution is in [NOTICE](NOTICE).
+The Touch Bar bridge and animated Claude character use Janelle Tan’s MIT-licensed [touchbar-claude](https://github.com/nokzon/touchbar-claude). The Codex character uses the same animation engine with a blue terminal skin. See [NOTICE](NOTICE) for attribution.

@@ -108,7 +108,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if state.showTouchBar {
             if touchBar.setVisible(true) {
-                touchBar.update(session: focus, attention: state.attentionCount, demo: state.demo)
+                touchBar.update(session: focus, attention: state.attentionCount, demo: state.demo,
+                                expandOnActivity: state.expandTouchBar)
             } else {
                 state.setTouchBarUnavailable()
             }
@@ -146,10 +147,11 @@ final class AppState: ObservableObject {
     @Published private(set) var pin: String?
     @Published private(set) var demo: Bool
     @Published private(set) var showTouchBar = UserDefaults.standard.bool(forKey: "showTouchBar")
+    @Published private(set) var expandTouchBar = UserDefaults.standard.bool(forKey: "expandTouchBar")
     @Published private(set) var message: String?
     var onChange: (() -> Void)?
     private let store = SessionStore()
-    private var demoScenario = DemoScenario.deepSeek
+    private var demoScenario = DemoScenario.sonnet
 
     init(demo: Bool) {
         self.demo = demo
@@ -174,7 +176,7 @@ final class AppState: ObservableObject {
 
     func toggleDemo() {
         demo.toggle()
-        demoScenario = .deepSeek
+        demoScenario = .sonnet
         pin = demo ? DemoScenario.pinnedSession : UserDefaults.standard.string(forKey: "pin")
         message = nil
         refresh()
@@ -190,6 +192,11 @@ final class AppState: ObservableObject {
         showTouchBar.toggle()
         UserDefaults.standard.set(showTouchBar, forKey: "showTouchBar")
         onChange?()
+    }
+
+    func toggleTouchBarExpansion() {
+        expandTouchBar.toggle()
+        UserDefaults.standard.set(expandTouchBar, forKey: "expandTouchBar")
     }
 
     func setTouchBarUnavailable() {
@@ -258,6 +265,10 @@ struct SessionPanel: View {
                 Toggle("Touch Bar", isOn: Binding(get: { state.showTouchBar }, set: { _ in state.toggleTouchBar() }))
                     .toggleStyle(.switch)
                 Menu {
+                    Toggle("Expand Touch Bar during activity",
+                           isOn: Binding(get: { state.expandTouchBar }, set: { _ in state.toggleTouchBarExpansion() }))
+                        .disabled(!state.showTouchBar)
+                    Divider()
                     Button("Quit Interactive AI Touchbar") { NSApplication.shared.terminate(nil) }
                 } label: {
                     Image(systemName: "gearshape").accessibilityLabel("Settings")

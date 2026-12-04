@@ -1,5 +1,6 @@
-The optional Touch Bar Control Strip integration adapts the private API bridge
-from touchbar-claude by Janelle Tan.
+The optional Touch Bar Control Strip integration and mascot renderer adapt
+the private API bridge, pixel poses, and animations from touchbar-claude by
+Janelle Tan, revision 46c32aa5e7f67178514bd276b56b974aade11839.
 https://github.com/nokzon/touchbar-claude
 
 MIT License

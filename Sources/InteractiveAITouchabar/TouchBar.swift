@@ -1,5 +1,6 @@
 import AppKit
 import ObjectiveC.runtime
+import QuartzCore
 
 enum ModelLogo {
     private static let images: [String: NSImage] = {
@@ -32,10 +33,12 @@ final class TouchBar: NSObject, NSTouchBarDelegate {
     private let identifier = NSTouchBarItem.Identifier("com.interactiveaitouchabar.control-strip")
     private let detailsID = NSTouchBarItem.Identifier("com.interactiveaitouchabar.details")
     private let openID = NSTouchBarItem.Identifier("com.interactiveaitouchabar.open")
-    private let chip = TouchBarChip()
-    private let details = TouchBarDetails()
+    private let mascot = TouchBarMascot()
+    private lazy var chip = TouchBarChip(mascot: mascot)
+    private lazy var details = TouchBarDetails(mascot: mascot)
     private var item: NSCustomTouchBarItem?
     private var visible = false
+    private var animationTimer: Timer?
     private lazy var expanded: NSTouchBar = {
         let bar = NSTouchBar()
         bar.delegate = self
@@ -69,10 +72,23 @@ final class TouchBar: NSObject, NSTouchBarDelegate {
         if !enabled { minimizeDetails() }
         presence(identifier.rawValue as CFString, enabled)
         visible = enabled
+        if enabled {
+            let timer = Timer(timeInterval: 1.0 / 24, repeats: true) { [weak self] _ in
+                guard let self, mascot.animates, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+                chip.needsDisplay = true
+                if details.window != nil { details.needsDisplay = true }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            animationTimer = timer
+        } else {
+            animationTimer?.invalidate()
+            animationTimer = nil
+        }
         return true
     }
 
-    func update(session: Session?, attention: Int, demo: Bool) {
+    func update(session: Session?, attention: Int, demo: Bool, expandOnActivity: Bool) {
+        let activityChanged = mascot.update(session: session)
         chip.session = session
         chip.attention = attention
         chip.demo = demo
@@ -84,9 +100,14 @@ final class TouchBar: NSObject, NSTouchBarDelegate {
         details.demo = demo
         details.setAccessibilityLabel(accessibilityLabel)
         details.needsDisplay = true
+        if expandOnActivity, !demo, activityChanged, let session {
+            let activity = SessionMascot.motion(for: session, at: Date())
+            if activity == .working || activity == .waiting { showDetails(showFallback: false) }
+        }
     }
 
     func tick() {
+        if mascot.update(session: chip.session) { chip.needsDisplay = true }
         if details.window != nil { details.needsDisplay = true }
     }
 
@@ -100,10 +121,10 @@ final class TouchBar: NSObject, NSTouchBarDelegate {
         return item
     }
 
-    private func showDetails() {
+    private func showDetails(showFallback: Bool = true) {
         let selector = NSSelectorFromString("presentSystemModalTouchBar:systemTrayItemIdentifier:")
         guard let method = class_getClassMethod(NSTouchBar.self, selector) else {
-            onFallback?()
+            if showFallback { onFallback?() }
             return
         }
         let show = unsafeBitCast(method_getImplementation(method),
@@ -125,14 +146,60 @@ final class TouchBar: NSObject, NSTouchBarDelegate {
     }
 }
 
+private final class TouchBarMascot {
+    private var character: SessionMascot?
+    private var sessionID: String?
+    private var phase = Phase.ready
+    private var phaseSince: Date?
+    private var animationStart = CACurrentMediaTime()
+
+    var animates: Bool { character != nil }
+
+    @discardableResult
+    func update(session: Session?) -> Bool {
+        let character = session.flatMap(SessionMascot.init(session:))
+        let phase = session.map { SessionMascot.motion(for: $0, at: Date()) } ?? .ready
+        guard character != self.character || session?.id != sessionID || phase != self.phase
+            || session?.phaseSince != phaseSince else { return false }
+        self.character = character
+        sessionID = session?.id
+        self.phase = phase
+        phaseSince = session?.phaseSince
+        animationStart = CACurrentMediaTime()
+        return true
+    }
+
+    func draw(in bounds: NSRect, compact: Bool) -> Bool {
+        guard let character, let graphics = NSGraphicsContext.current?.cgContext else { return false }
+        let mood: Mood
+        switch phase {
+        case .working: mood = .working
+        case .waiting: mood = .waiting
+        case .done: mood = .done
+        default: mood = .idle
+        }
+        let elapsed = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : CACurrentMediaTime() - animationStart
+        let scene = Scene(skin: character == .claude ? .claude : .codex,
+                          mood: mood, t: elapsed, title: "", subtitle: "")
+        graphics.saveGState()
+        graphics.translateBy(x: bounds.minX, y: bounds.maxY)
+        graphics.scaleBy(x: 1, y: -1)
+        Renderer.draw(graphics, bounds: NSRect(origin: .zero, size: bounds.size), scene: scene, compact: compact)
+        graphics.restoreGState()
+        return true
+    }
+}
+
 private final class TouchBarChip: NSView, NSGestureRecognizerDelegate {
     var session: Session?
     var attention = 0
     var demo = false
     var onTap: (() -> Void)?
     var onHold: (() -> Void)?
+    private let mascot: TouchBarMascot
 
-    init() {
+    init(mascot: TouchBarMascot) {
+        self.mascot = mascot
         super.init(frame: NSRect(x: 0, y: 0, width: 64, height: 30))
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
@@ -161,16 +228,24 @@ private final class TouchBarChip: NSView, NSGestureRecognizerDelegate {
         NSColor.white.withAlphaComponent(0.15).setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 5, yRadius: 5).fill()
         let mark = ModelMark(session?.model)
-        if let logo = ModelLogo.image(for: mark) {
-            logo.draw(in: NSRect(x: 10, y: 5, width: 20, height: 20))
+        let drewMascot = mascot.draw(in: NSRect(x: 2, y: 1, width: 43, height: 28), compact: true)
+        if drewMascot {
+            if let logo = ModelLogo.image(for: mark) {
+                logo.draw(in: NSRect(x: 46, y: 12, width: 13, height: 13))
+            }
+            let tag = demo ? "Demo" : session?.phase == .waiting ? "!" + (attention > 1 ? String(min(attention, 9)) : "") : ""
+            drawText(tag, at: NSRect(x: 44, y: 1, width: 18, height: 10), size: 7,
+                     color: session?.phase == .waiting ? .systemOrange : .white, bold: true)
         } else {
-            drawText(mark.shortName, at: NSRect(x: 5, y: 7, width: 27, height: 16), size: 12, bold: true)
+            if let logo = ModelLogo.image(for: mark) {
+                logo.draw(in: NSRect(x: 10, y: 5, width: 20, height: 20))
+            } else {
+                drawText(mark.shortName, at: NSRect(x: 5, y: 7, width: 27, height: 16), size: 12, bold: true)
+            }
+            let status = demo ? "Demo" : session?.phase.indicator ?? "·"
+            drawText(status, at: NSRect(x: 34, y: 7, width: 29, height: 16), size: demo ? 9 : 12,
+                     color: session?.phase == .waiting ? .systemOrange : .white, bold: true)
         }
-        let phase = session?.phase.indicator ?? "·"
-        let status = demo ? "Demo" : phase + (attention > 1 ? String(min(attention, 99)) : "")
-        let statusColor = session?.phase == .waiting ? NSColor.systemOrange : .white
-        drawText(status, at: NSRect(x: 34, y: 7, width: 29, height: 16), size: demo ? 9 : 12,
-                 color: statusColor, bold: true)
     }
 
     override func accessibilityPerformPress() -> Bool {
@@ -188,8 +263,10 @@ private final class TouchBarChip: NSView, NSGestureRecognizerDelegate {
 private final class TouchBarDetails: NSView {
     var session: Session?
     var demo = false
+    private let mascot: TouchBarMascot
 
-    init() {
+    init(mascot: TouchBarMascot) {
+        self.mascot = mascot
         super.init(frame: NSRect(x: 0, y: 0, width: 590, height: 30))
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
@@ -205,8 +282,9 @@ private final class TouchBarDetails: NSView {
             return
         }
         let mark = ModelMark(session.model)
-        if let logo = ModelLogo.image(for: mark) {
-            logo.draw(in: NSRect(x: 7, y: 5, width: 20, height: 20))
+        if !mascot.draw(in: NSRect(x: 2, y: 0, width: 73, height: 30), compact: false),
+           let logo = ModelLogo.image(for: mark) {
+            logo.draw(in: NSRect(x: 24, y: 5, width: 20, height: 20))
         }
         let now = Date()
         let context = session.usage?.context
@@ -216,8 +294,8 @@ private final class TouchBarDetails: NSView {
             $0.label.replacingOccurrences(of: " limit", with: "") + " \($0.remainingPercent)%"
         }
         let reset = limits.compactMap(\.resetsAt).min().map { "Left · resets in " + compactDuration($0.timeIntervalSince(now)) }
-        column(x: 33, width: 145, title: session.modelName, detail: demo ? "Demo · " + session.harness.name : session.harness.name)
-        column(x: 184, width: 151, title: left ?? "Context",
+        column(x: 76, width: 121, title: session.modelName, detail: demo ? "Demo · " + session.harness.name : session.harness.name)
+        column(x: 201, width: 137, title: left ?? "Context",
                detail: left == nil ? context?.display ?? "Unavailable" : (context?.display ?? "") + " context")
         column(x: 341, width: 131, title: quota.isEmpty ? "Plan limits" : quota.joined(separator: " · "),
                detail: reset ?? (quota.isEmpty ? "Unavailable" : "Remaining"))

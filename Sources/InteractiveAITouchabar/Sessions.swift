@@ -148,6 +148,29 @@ struct ModelMark {
     }
 }
 
+enum SessionMascot: Equatable {
+    case claude, codex
+
+    init?(session: Session) {
+        switch ModelMark(session.model).logo {
+        case "claude": self = .claude
+        case "openai": self = .codex
+        case nil where session.model == nil && session.harness == .claude: self = .claude
+        case nil where session.model == nil && session.harness == .codex: self = .codex
+        default: return nil
+        }
+    }
+
+    static func motion(for session: Session, at now: Date) -> Phase {
+        switch session.phase {
+        case .working where now.timeIntervalSince(session.updated) < 20 * 60: .working
+        case .waiting: .waiting
+        case .done where now.timeIntervalSince(session.phaseSince) < 60: .done
+        default: .ready
+        }
+    }
+}
+
 struct SessionLedger: Codable {
     private(set) var sessions: [String: Session] = [:]
     private var closed: [String: Date] = [:]
@@ -206,7 +229,8 @@ struct SessionLedger: Codable {
         let ordered = sessions.sorted(by: ordered)
         return ordered.first(where: { $0.phase == .waiting })
             ?? ordered.first(where: { $0.id == pin })
-            ?? ordered.first
+            ?? ordered.first(where: { $0.phase == .working })
+            ?? ordered.max { $0.updated < $1.updated }
     }
 
     private static func ordered(_ first: Session, _ second: Session) -> Bool {
@@ -252,16 +276,16 @@ struct SessionStore {
 }
 
 enum DemoScenario: Int {
-    case deepSeek, sonnet, approval
+    case sonnet, codex, approval
 
     static let pinnedSession = "demo:hermes"
     private static let startedAt = Date().addingTimeInterval(-420)
 
     var next: DemoScenario {
         switch self {
-        case .deepSeek: .sonnet
-        case .sonnet: .approval
-        case .approval: .deepSeek
+        case .sonnet: .codex
+        case .codex: .approval
+        case .approval: .sonnet
         }
     }
 
@@ -279,7 +303,7 @@ enum DemoScenario: Int {
             Session(id: "demo:claude", harness: .claude, phase: .done,
                     phaseSince: time, updated: time, model: "claude-opus-5-5", project: "API", destination: nil),
             Session(id: Self.pinnedSession, harness: .hermes, phase: .working,
-                    phaseSince: time, updated: time, model: self == .deepSeek ? "deepseek-v4" : "claude-sonnet-5",
+                    phaseSince: time, updated: time, model: self == .sonnet ? "claude-sonnet-5" : "gpt-6.2-astra",
                     project: "Research", destination: nil,
                     usage: UsageStats(context: ContextStats(used: 27_400, capacity: 128_000), requestTokens: 28_032),
                     startedAt: Self.startedAt)

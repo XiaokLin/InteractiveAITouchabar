@@ -16,7 +16,9 @@ struct SessionTests {
         try tests.testClaudeUsageTracksTheContextAndQuotas()
         try tests.testCodexReadsUsageFromItsRollout()
         try tests.testHermesUsesReportedModelAndDropsContextOnSwitch()
-        print("12 session tests passed.")
+        try tests.testMascotTracksServingModelAndPhase()
+        tests.testNewlyOpenedSessionCanReplaceAnOlderFinishedSession()
+        print("14 session tests passed.")
     }
 
     private func require<T>(_ value: T?, line: UInt = #line) throws -> T {
@@ -139,10 +141,10 @@ struct SessionTests {
     }
 
     private func testDemoShowsTwoModelsThenApproval() {
-        let first = DemoScenario.deepSeek
+        let first = DemoScenario.sonnet
         let steps = [first, first.next, first.next.next]
         let focus = steps.map { SessionLedger.focus($0.sessions, pin: DemoScenario.pinnedSession) }
-        precondition(focus.map { ModelMark($0?.model).shortName } == ["DS", "S", "GPT"])
+        precondition(focus.map { ModelMark($0?.model).shortName } == ["S", "GPT", "GPT"])
         precondition(focus.last.flatMap { $0 }?.phase == .waiting)
     }
 
@@ -210,5 +212,30 @@ struct SessionTests {
         precondition(session.usage?.context?.estimated == false)
         precondition(session.usage?.requestTokens == 1800)
         precondition(session.elapsed(at: time.addingTimeInterval(3)) == 3)
+    }
+
+    private func testMascotTracksServingModelAndPhase() throws {
+        var ledger = SessionLedger()
+        ledger.apply(SessionEvent(harness: .hermes, sessionID: "one", change: .phase(.working),
+                                  model: "gpt-6.2-astra", time: time))
+        let astra = try require(ledger.visible(at: time).first)
+        precondition(SessionMascot(session: astra) == .codex)
+        precondition(SessionMascot.motion(for: astra, at: time) == .working)
+        precondition(SessionMascot.motion(for: astra, at: time.addingTimeInterval(1500)) == .ready)
+
+        ledger.apply(SessionEvent(harness: .hermes, sessionID: "one", change: .phase(.done),
+                                  model: "claude-sonnet-5", time: time.addingTimeInterval(20)))
+        let sonnet = try require(ledger.visible(at: time.addingTimeInterval(20)).first)
+        precondition(SessionMascot(session: sonnet) == .claude)
+        precondition(SessionMascot.motion(for: sonnet, at: time.addingTimeInterval(21)) == .done)
+        precondition(SessionMascot.motion(for: sonnet, at: time.addingTimeInterval(81)) == .ready)
+    }
+
+    private func testNewlyOpenedSessionCanReplaceAnOlderFinishedSession() {
+        var ledger = SessionLedger()
+        ledger.apply(SessionEvent(harness: .hermes, sessionID: "done", change: .phase(.done), time: time))
+        ledger.apply(SessionEvent(harness: .claude, sessionID: "fresh", change: .phase(.ready),
+                                  time: time.addingTimeInterval(1)))
+        precondition(SessionLedger.focus(ledger.visible(at: time.addingTimeInterval(2)), pin: nil)?.id == "claude:fresh")
     }
 }
