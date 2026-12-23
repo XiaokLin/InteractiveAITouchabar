@@ -15,6 +15,10 @@ enum InteractiveAITouchabar {
             }
             return
         }
+        if arguments.first == "touchbar-diagnostics" {
+            print(TouchBar.diagnostics())
+            return
+        }
         if arguments.first == "status" {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -62,6 +66,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         touchBar.onFallback = { [weak self] in self?.showPopover() }
+        state.onShowTouchBar = { [weak self] in
+            guard let self else { return false }
+            return touchBar.showDetails()
+        }
         state.refresh()
         state.checkConnections()
         render()
@@ -87,6 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showPopover() {
         guard !popover.isShown, let button = status.button else { return }
         state.checkConnections()
+        let screen = button.window?.screen ?? NSScreen.main
+        state.panelBodyHeightLimit = max(120, min(420, (screen?.visibleFrame.height ?? 650) - 160))
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
@@ -101,7 +111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.title = "Demo"
         } else {
             let stateSuffix = focus.map { $0.phase == .waiting && !$0.needsAttention ? "–" : $0.phase.indicator } ?? ""
-            button.title = logo == nil ? ([mark.shortName, stateSuffix].filter { !$0.isEmpty }.joined(separator: " ")) : stateSuffix
+            let name = focus?.harness == .claude ? "Claude" : focus?.harness.name ?? "AI"
+            button.title = [name, stateSuffix].filter { !$0.isEmpty }.joined(separator: " ")
             if state.attentionCount > 1 { button.title += String(state.attentionCount) }
         }
         let description = focus.map { "\($0.modelName), \($0.phaseLabel), \($0.title)" } ?? "No active AI sessions"
@@ -148,7 +159,10 @@ final class AppState: ObservableObject {
     @Published private(set) var sessions: [Session] = []
     @Published private(set) var pin: String?
     @Published private(set) var demo: Bool
-    @Published private(set) var showTouchBar = UserDefaults.standard.bool(forKey: "showTouchBar")
+    @Published private(set) var showTouchBar = UserDefaults.standard.object(forKey: "showTouchBar") as? Bool
+        ?? TouchBar.hardwareDetected
+    @Published private(set) var touchBarMessage: String?
+    @Published var panelBodyHeightLimit: CGFloat = 420
     @Published private(set) var expandTouchBar = UserDefaults.standard.bool(forKey: "expandTouchBar")
     @Published private(set) var message: String?
     @Published private(set) var connections: [Harness: HookConfiguration] = [:]
@@ -159,6 +173,7 @@ final class AppState: ObservableObject {
     @Published private(set) var verificationPending: [Harness: Date] = [:]
     @Published private(set) var lastEvents: [String: Date] = [:]
     var onChange: (() -> Void)?
+    var onShowTouchBar: (() -> Bool)?
     private let store = SessionStore()
     private var demoScenario = DemoScenario.sonnet
 
@@ -214,7 +229,9 @@ final class AppState: ObservableObject {
         pin = demo ? demoScenario.pinnedSession : Self.livePin()
         message = nil
         refresh()
-        if !demo { checkConnections() }
+        if demo {
+            if showTouchBar { requestTouchBar() }
+        } else { checkConnections() }
     }
 
     func advanceDemo() {
@@ -224,10 +241,23 @@ final class AppState: ObservableObject {
     }
 
     func toggleTouchBar() {
-        message = nil
+        touchBarMessage = nil
         showTouchBar.toggle()
         UserDefaults.standard.set(showTouchBar, forKey: "showTouchBar")
         onChange?()
+    }
+
+    func requestTouchBar() {
+        if !showTouchBar {
+            showTouchBar = true
+            UserDefaults.standard.set(true, forKey: "showTouchBar")
+            onChange?()
+        }
+        guard showTouchBar, onShowTouchBar?() == true else {
+            touchBarMessage = "Touch Bar presentation API unavailable. Use the menu bar instead."
+            return
+        }
+        touchBarMessage = "Display requested. If the physical bar stays unchanged, check Keyboard → Touch Bar Settings."
     }
 
     func toggleTouchBarExpansion() {
@@ -239,7 +269,7 @@ final class AppState: ObservableObject {
     func setTouchBarUnavailable() {
         showTouchBar = false
         UserDefaults.standard.set(false, forKey: "showTouchBar")
-        message = "The Touch Bar Control Strip is unavailable on this Mac."
+        touchBarMessage = "The Touch Bar presentation API is unavailable. The menu bar still works."
     }
 
     func checkConnections() {
@@ -345,49 +375,57 @@ struct SessionPanel: View {
     @State private var showConnections = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             header
-            if !state.demo && (showConnections || state.sessions.isEmpty) {
-                ConnectionPanel(state: state)
-                Divider()
-            }
-            if state.sessions.isEmpty {
-                Text("No active coding sessions").font(.headline)
-                Text("Launch a connected agent and send a prompt. The menu bar works even without a Touch Bar.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            } else {
-                if let focus = state.focus {
-                    row(focus, focused: true)
-                    metrics(focus)
-                }
-                let others = state.sessions.filter { $0.id != state.focus?.id }
-                if !others.isEmpty {
-                    ScrollView {
-                        VStack(spacing: 2) {
-                            ForEach(others) { row($0, focused: false) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !state.demo && (showConnections || state.sessions.isEmpty) {
+                        ConnectionPanel(state: state)
+                        Divider()
+                    }
+                    if state.sessions.isEmpty {
+                        Text("No active coding sessions").font(.headline)
+                        Text("Launch a connected agent and send a prompt.")
+                            .font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        if let focus = state.focus {
+                            row(focus, focused: true)
+                            metrics(focus)
+                        }
+                        ForEach(state.sessions.filter { $0.id != state.focus?.id }) {
+                            row($0, focused: false)
                         }
                     }
-                    .frame(height: min(CGFloat(others.count) * 67, 230))
+                    if let message = state.message {
+                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let message = state.touchBarMessage {
+                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 5)
             }
-            if let message = state.message {
-                Text(message).font(.footnote).foregroundStyle(.secondary)
-            }
+            // Bound the whole content area rather than just the session list.
+            // The header and controls remain on screen even with connections,
+            // long messages or many sessions, including small laptop displays.
+            .frame(height: bodyHeight)
             Divider()
             HStack {
                 Button(state.demo ? "Exit demo" : "Try demo", action: state.toggleDemo)
                 if !state.demo && !state.sessions.isEmpty {
-                    Button("Connections") {
+                    Button(showConnections ? "Sessions" : "Connections") {
                         showConnections.toggle()
                         if showConnections { state.checkConnections() }
                     }
                 }
                 if state.demo { Button("Next example", action: state.advanceDemo) }
                 Spacer()
-                Toggle("Touch Bar", isOn: Binding(get: { state.showTouchBar }, set: { _ in state.toggleTouchBar() }))
-                    .toggleStyle(.switch)
                 Menu {
-                    Toggle("Expand Touch Bar during activity",
+                    Toggle("Show during new activity",
                            isOn: Binding(get: { state.expandTouchBar }, set: { _ in state.toggleTouchBarExpansion() }))
                         .disabled(!state.showTouchBar)
                     Divider()
@@ -397,10 +435,25 @@ struct SessionPanel: View {
                 }
                 .fixedSize()
             }
-            .controlSize(.small)
+            HStack {
+                Toggle("Touch Bar", isOn: Binding(get: { state.showTouchBar }, set: { _ in state.toggleTouchBar() }))
+                    .toggleStyle(.switch)
+                Spacer()
+                Button("Show Touch Bar", action: state.requestTouchBar)
+            }
+            .controlSize(.regular)
         }
         .padding(14)
-        .frame(width: 420)
+        .frame(width: 376)
+        .controlSize(.small)
+    }
+
+    private var bodyHeight: CGFloat {
+        let connections = !state.demo && (showConnections || state.sessions.isEmpty)
+        let messages = (state.message != nil ? 44 : 0) + (state.touchBarMessage != nil ? 44 : 0)
+        let rows = max(0, state.sessions.count - 1)
+        let base = state.sessions.isEmpty ? 78 : 216 + CGFloat(rows) * 62
+        return min(state.panelBodyHeightLimit, base + CGFloat(messages) + (connections ? 240 : 0))
     }
 
     private var header: some View {
@@ -467,7 +520,7 @@ struct SessionPanel: View {
                     metric("Context window", value: context?.display ?? "Unavailable",
                            detail: context?.remainingLabel.map { $0.replacingOccurrences(of: " left", with: " tokens left") })
                     metric("Session time", value: compactDuration(session.elapsed(at: timeline.date)),
-                           detail: session.usage?.sessionTokens.map { compactTokens($0) + " session tokens" }
+                           detail: session.usage?.sessionTokens.map { compactTokens($0) + " cumulative tokens" }
                                ?? session.usage?.requestTokens.map { compactTokens($0) + " last request" })
                 }
                 GridRow {
@@ -489,7 +542,10 @@ struct SessionPanel: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.caption).foregroundStyle(.secondary)
             Text(value).font(.system(.callout, design: .monospaced).weight(.semibold))
-            if let detail { Text(detail).font(.caption2).foregroundStyle(.secondary) }
+            if let detail {
+                Text(detail).font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(8)

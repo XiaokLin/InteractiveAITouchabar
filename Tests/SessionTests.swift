@@ -20,7 +20,25 @@ struct SessionTests {
         try tests.testStaleApprovalAndLocalDismissal()
         try tests.testMascotTracksServingModelAndPhase()
         tests.testNewlyOpenedSessionCanReplaceAnOlderFinishedSession()
-        print("16 session tests passed.")
+        tests.testTouchBarPresentationOnEnableAndActivity()
+        print("17 session and presentation tests passed.")
+    }
+
+    private func testTouchBarPresentationOnEnableAndActivity() {
+        var policy = TouchBarPresentationPolicy()
+        precondition(!policy.shouldPresent(activityChanged: true, active: true, autoExpand: true, demo: false))
+        policy.enabled()
+        precondition(policy.shouldPresent(activityChanged: false, active: false, autoExpand: false, demo: false))
+        precondition(policy.shouldPresent(activityChanged: false, active: true, autoExpand: false, demo: true))
+        policy.didRequest()
+        precondition(!policy.shouldPresent(activityChanged: false, active: true, autoExpand: true, demo: false))
+        precondition(!policy.shouldPresent(activityChanged: true, active: true, autoExpand: false, demo: false))
+        precondition(!policy.shouldPresent(activityChanged: true, active: true, autoExpand: true, demo: true))
+        precondition(policy.shouldPresent(activityChanged: true, active: true, autoExpand: true, demo: false))
+        policy.disabled()
+        precondition(!policy.shouldPresent(activityChanged: true, active: true, autoExpand: true, demo: false))
+        policy.enabled()
+        precondition(policy.shouldPresent(activityChanged: false, active: false, autoExpand: false, demo: false))
     }
 
     private func require<T>(_ value: T?, line: UInt = #line) throws -> T {
