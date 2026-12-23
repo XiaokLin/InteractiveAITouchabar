@@ -17,7 +17,9 @@ enum Hooks {
         }
         if harness == .codex, let path = fields["transcript_path"] as? String,
            ["PostModelRequest", "Stop", "SessionEnd"].contains(fields["hook_event_name"] as? String ?? "") {
-            event.usage = latestCodexUsage(at: URL(fileURLWithPath: path))
+            let log = URL(fileURLWithPath: path)
+            event.usage = latestCodexUsage(at: log)
+            event.quota = latestCodexQuota(at: log)
         }
         try? SessionStore().record(event)
     }
@@ -29,6 +31,8 @@ enum Hooks {
         guard let id = token(fields["session_id"], limit: 160, punctuation: "-_:."),
               let name = fields["hook_event_name"] as? String else { return nil }
         let change: Change
+        let toolName = fields["tool_name"] as? String
+        var activity: AgentActivity?
         switch (harness, name) {
         case (.codex, "SessionStart"), (.claude, "SessionStart"):
             if fields["source"] as? String == "compact" { return nil }
@@ -36,9 +40,15 @@ enum Hooks {
         case (.codex, "UserPromptSubmit"), (.claude, "UserPromptSubmit"),
              (.codex, "PostToolUse"), (.claude, "PostToolUse"), (.claude, "PostToolUseFailure"):
             change = .phase(.working)
+            activity = .thinking
+        case (.codex, "PreToolUse"), (.claude, "PreToolUse"):
+            let asksUser = ["askuserquestion", "request_user_input", "exitplanmode"].contains(toolName?.lowercased() ?? "")
+            change = .phase(asksUser ? .waiting : .working)
+            activity = AgentActivity.classify(toolName)
         case (.codex, "PreModelRequest"), (.codex, "PostModelRequest"):
             if let agent = fields["agent_type"] as? String, !["root", "main"].contains(agent) { return nil }
             change = name == "PreModelRequest" ? .phase(.working) : .updateModel
+            if name == "PreModelRequest" { activity = .thinking }
         case (.codex, "PermissionRequest"), (.claude, "PermissionRequest"):
             change = .phase(.waiting)
         case (.claude, "Notification"):
@@ -74,7 +84,11 @@ enum Hooks {
             destination: destination(for: harness, id: id, environment: environment),
             usage: usage,
             requestID: change == .phase(.waiting) ? token(fields["tool_use_id"] ?? fields["call_id"], limit: 160, punctuation: "-_:.") : nil,
-            verificationPrompt: name == "UserPromptSubmit", time: time
+            verificationPrompt: name == "UserPromptSubmit", activity: activity,
+            toolStarted: name == "PreToolUse",
+            completedToolID: ["PostToolUse", "PostToolUseFailure"].contains(name)
+                ? token(fields["tool_use_id"] ?? fields["call_id"], limit: 160, punctuation: "-_:.") : nil,
+            time: time
         )
     }
 
@@ -95,6 +109,46 @@ enum Hooks {
             let usage = ReportedUsage.codex(payload)
             return usage.isEmpty ? nil : usage
         }
+    }
+
+    // Use the timestamp in the record, not file mtime or refresh time.
+    static func latestCodexQuota(at file: URL) -> ProviderQuota? {
+        lastLogValue(at: file) { entry in
+            guard entry["type"] as? String == "event_msg",
+                  let payload = entry["payload"] as? [String: Any],
+                  payload["type"] as? String == "token_count",
+                  let stamp = entry["timestamp"] as? String,
+                  let limits = ReportedUsage.codex(payload).limits, !limits.isEmpty else { return nil }
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let date = formatter.date(from: stamp) ?? ISO8601DateFormatter().date(from: stamp)
+            guard let date, date <= Date().addingTimeInterval(60) else { return nil }
+            return ProviderQuota(limits: limits, observedAt: date, source: .codexRollout)
+        }
+    }
+
+    // Bounded scan of canonical date directories. Read only local quota records,
+    // skip symlinked rollout files, and never persist conversation text.
+    static func recentCodexQuota(home: URL, now: Date = Date()) -> ProviderQuota? {
+        let fm = FileManager.default
+        let calendar = Calendar(identifier: .gregorian)
+        var candidates: [(URL, Date)] = []
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        let root = home.appendingPathComponent("sessions", isDirectory: true)
+        for offset in 0..<8 {
+            guard let day = calendar.date(byAdding: .day, value: -offset, to: now) else { continue }
+            let c = calendar.dateComponents([.year, .month, .day], from: day)
+            guard let year = c.year, let month = c.month, let number = c.day else { continue }
+            let directory = root.appendingPathComponent(String(format: "%04d/%02d/%02d", year, month, number))
+            guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else { continue }
+            for file in files where file.lastPathComponent.hasPrefix("rollout-") && file.pathExtension == "jsonl" {
+                guard let attrs = try? file.resourceValues(forKeys: keys), attrs.isRegularFile == true,
+                      attrs.isSymbolicLink != true, let modified = attrs.contentModificationDate else { continue }
+                candidates.append((file, modified))
+            }
+        }
+        return candidates.sorted { $0.1 > $1.1 }.prefix(40)
+            .compactMap { latestCodexQuota(at: $0.0) }.max { $0.observedAt < $1.observedAt }
     }
 
     private static func lastLogValue<T>(at file: URL, parse: ([String: Any]) -> T?) -> T? {

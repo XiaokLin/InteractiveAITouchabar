@@ -8,7 +8,7 @@ import QuartzCore
 // 1-unit grid where the body spans x 6...100 and the feet touch the ground at y = 84.
 // Everything is drawn procedurally every frame from the current mood + elapsed time.
 
-enum Mood: String { case idle, working, waiting, done }
+enum Mood: String { case idle, thinking, working, terminal, reading, waiting, done, error }
 
 struct ArmPose { var dx: CGFloat = 0; var dy: CGFloat = 0; var rot: CGFloat = 0 }
 enum EyeStyle { case normal, focused, happy }
@@ -406,6 +406,59 @@ enum Renderer {
             var p = idlePose(t)
             if compact { p.gx = 0 }
             drawMascot(c, p, skin: sc.skin)
+
+        case .thinking:
+            var p = Pose()
+            breathe(&p, t)
+            blink(&p, t)
+            p.eyeDY = -3
+            p.rArm.rot = -18
+            drawMascot(c, p, skin: sc.skin)
+            for i in 0..<3 {
+                let glow = 0.35 + 0.65 * max(0, sin(t * 3 - Double(i) * 0.9))
+                c.setFillColor(CGColor(gray: 1, alpha: CGFloat(glow)))
+                c.fill(CGRect(x: CGFloat(35 + i * 14), y: -16, width: 8, height: 8))
+            }
+
+        case .terminal:
+            var p = Pose()
+            p.eyeDY = 5
+            p.lArm.dy = CGFloat(5 + 3 * sin(t * 18))
+            p.rArm.dy = CGFloat(5 + 3 * cos(t * 18))
+            drawMascot(c, p, skin: sc.skin)
+            c.setFillColor(rgb(0x3B4650))
+            c.fill(CGRect(x: 12, y: 49, width: 84, height: 28))
+            c.setFillColor(rgb(0x88DCA6))
+            for i in 0..<4 {
+                c.fill(CGRect(x: CGFloat(20 + i * 15), y: 57, width: 9, height: 4))
+            }
+            if Int(t * 3) % 2 == 0 { c.fill(CGRect(x: 20, y: 65, width: 14, height: 4)) }
+
+        case .reading:
+            var p = Pose()
+            p.eyeDY = 5
+            p.eyeDX = CGFloat(4 * sin(t * 2))
+            blink(&p, t)
+            drawMascot(c, p, skin: sc.skin)
+            c.setFillColor(rgb(0xC6D5E3))
+            c.fill(CGRect(x: 21, y: 48, width: 31, height: 27))
+            c.fill(CGRect(x: 56, y: 48, width: 31, height: 27))
+            c.setFillColor(rgb(0x627888))
+            for y in [54, 62, 70] {
+                c.fill(CGRect(x: 25, y: CGFloat(y), width: 23, height: 2))
+                c.fill(CGRect(x: 60, y: CGFloat(y), width: 23, height: 2))
+            }
+
+        case .error:
+            var p = Pose()
+            p.bodyDY = 7
+            p.eyeDY = 5
+            p.lArm.dy = 5
+            p.rArm.dy = 5
+            drawMascot(c, p, skin: sc.skin)
+            c.setFillColor(rgb(0xEB7474))
+            c.fill(CGRect(x: 48, y: -17, width: 10, height: 9))
+            c.fill(CGRect(x: 48, y: -5, width: 10, height: 4))
 
         case .waiting:
             let p = waitingPose(t)

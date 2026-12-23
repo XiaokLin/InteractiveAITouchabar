@@ -47,6 +47,43 @@ enum Phase: String, Codable, Equatable {
     }
 }
 
+enum AgentActivity: String, Codable, Equatable {
+    case thinking, editing, terminal, reading, tool
+
+    var label: String {
+        switch self {
+        case .thinking: "Thinking"
+        case .editing: "Editing files"
+        case .terminal: "Running command"
+        case .reading: "Reading / searching"
+        case .tool: "Using a tool"
+        }
+    }
+
+    // Only fixed categories are retained, never command text, prompts or paths.
+    static func classify(_ name: String?) -> AgentActivity {
+        switch name?.lowercased() {
+        case "edit", "write", "multiedit", "notebookedit", "apply_patch": .editing
+        case "bash", "shell", "shell_command", "exec_command", "terminal", "write_stdin": .terminal
+        case "read", "glob", "grep", "websearch", "webfetch", "search", "read_file": .reading
+        default: .tool
+        }
+    }
+}
+
+enum TouchBarMode: String, CaseIterable, Codable, Hashable {
+    case activity, usage, minimal
+
+    var title: String { rawValue.capitalized }
+    var next: Self {
+        switch self {
+        case .activity: .usage
+        case .usage: .minimal
+        case .minimal: .activity
+        }
+    }
+}
+
 enum Change: Equatable {
     case phase(Phase)
     case updateModel
@@ -85,6 +122,10 @@ struct SessionEvent {
     var usage: UsageStats? = nil
     var requestID: String? = nil
     var verificationPrompt = false
+    var activity: AgentActivity? = nil
+    var toolStarted = false
+    var completedToolID: String? = nil
+    var quota: ProviderQuota? = nil
     var time = Date()
 
     var key: String { harness.rawValue + ":" + sessionID }
@@ -105,10 +146,17 @@ struct Session: Codable, Equatable, Identifiable {
     // A dismissed alert is local only; it must never approve or reject a tool.
     var requestID: String? = nil
     var alertDismissed: Bool? = nil
+    var activity: AgentActivity? = nil
+    var acknowledgedAt: Date? = nil
 
     var needsAttention: Bool { phase == .waiting && alertDismissed != true }
     var phaseLabel: String {
-        phase == .waiting && !needsAttention ? "Approval alert paused" : phase.label
+        if phase == .waiting && !needsAttention { return "Attention alert paused" }
+        if phase == .working {
+            if Date().timeIntervalSince(updated) > 20 * 60 { return "Last seen working" }
+            return activity?.label ?? phase.label
+        }
+        return phase.label
     }
 
     func elapsed(at now: Date) -> TimeInterval {
@@ -169,7 +217,8 @@ enum SessionMascot: Equatable {
         switch session.phase {
         case .working where now.timeIntervalSince(session.updated) < 20 * 60: .working
         case .waiting where session.needsAttention: .waiting
-        case .done where now.timeIntervalSince(session.phaseSince) < 60: .done
+        case .done where session.acknowledgedAt == nil && now.timeIntervalSince(session.phaseSince) < 60: .done
+        case .failed where now.timeIntervalSince(session.phaseSince) < 60: .failed
         default: .ready
         }
     }
@@ -180,8 +229,9 @@ struct SessionLedger: Codable {
     private var closed: [String: Date] = [:]
     private(set) var lastEvents: [String: Date] = [:]
     private(set) var lastPrompts: [String: Date] = [:]
+    private(set) var quotas: [String: ProviderQuota] = [:]
 
-    private enum CodingKeys: String, CodingKey { case sessions, closed, lastEvents, lastPrompts }
+    private enum CodingKeys: String, CodingKey { case sessions, closed, lastEvents, lastPrompts, quotas }
     private struct SessionKey: CodingKey {
         let stringValue: String
         var intValue: Int? { nil }
@@ -209,6 +259,8 @@ struct SessionLedger: Codable {
             .filter { Harness(rawValue: $0.key) != nil }
         lastPrompts = (try root.decodeIfPresent([String: Date].self, forKey: .lastPrompts) ?? [:])
             .filter { Harness(rawValue: $0.key) != nil }
+        quotas = ((try? root.decodeIfPresent([String: ProviderQuota].self, forKey: .quotas)) ?? [:])
+            .filter { Harness(rawValue: $0.key) != nil }
     }
 
     static func isSupportedKey(_ key: String) -> Bool {
@@ -228,6 +280,20 @@ struct SessionLedger: Codable {
         return true
     }
 
+    mutating func observeQuota(_ quota: ProviderQuota, for harness: Harness) {
+        guard !quota.limits.isEmpty,
+              quotas[harness.rawValue].map({ quota.observedAt >= $0.observedAt }) ?? true else { return }
+        quotas[harness.rawValue] = quota
+    }
+
+    mutating func acknowledge(_ session: Session, at now: Date = Date()) -> Bool {
+        guard var current = sessions[session.id], current.phase == .done,
+              current.phaseSince == session.phaseSince, current.acknowledgedAt == nil else { return false }
+        current.acknowledgedAt = now
+        sessions[session.id] = current
+        return true
+    }
+
     mutating func apply(_ event: SessionEvent) {
         prune(at: event.time)
         let old = sessions[event.key]
@@ -236,6 +302,10 @@ struct SessionLedger: Codable {
             closed.removeValue(forKey: event.key)
         }
         guard old.map({ event.time >= $0.updated }) ?? true else { return }
+        if let quota = event.quota { observeQuota(quota, for: event.harness) }
+        else if event.harness == .claude, let limits = event.usage?.limits, !limits.isEmpty {
+            observeQuota(ProviderQuota(limits: limits, observedAt: event.time, source: .statusLine), for: .claude)
+        }
         let harnessKey = event.harness.rawValue
         if lastEvents[harnessKey].map({ event.time > $0 }) ?? true { lastEvents[harnessKey] = event.time }
         if event.verificationPrompt, lastPrompts[harnessKey].map({ event.time > $0 }) ?? true {
@@ -259,7 +329,15 @@ struct SessionLedger: Codable {
         }
 
         var phase = old?.phase ?? .ready
-        if case .phase(let newPhase) = event.change { phase = newPhase }
+        if case .phase(let newPhase) = event.change {
+            // Other tools may start in parallel while the current approval is
+            // unresolved; a new pre-tool event must not erase the alert.
+            let unrelatedCompletion = event.completedToolID != nil && old?.requestID != nil
+                && event.completedToolID != old?.requestID
+            if !((event.toolStarted || unrelatedCompletion) && newPhase == .working && old?.needsAttention == true) {
+                phase = newPhase
+            }
+        }
         let newRequest = phase == .waiting && old?.phase == .waiting
             && event.requestID != nil && event.requestID != old?.requestID && old?.requestID != nil
         let samePhase = old?.phase == phase && !newRequest
@@ -273,7 +351,9 @@ struct SessionLedger: Codable {
             usage: usage.isEmpty ? nil : usage,
             startedAt: old?.endedAt == nil ? old?.startedAt ?? old?.phaseSince ?? event.time : event.time,
             requestID: phase == .waiting ? event.requestID ?? (samePhase ? old?.requestID : nil) : nil,
-            alertDismissed: phase == .waiting && samePhase ? old?.alertDismissed : nil
+            alertDismissed: phase == .waiting && samePhase ? old?.alertDismissed : nil,
+            activity: phase == .working ? event.activity ?? (samePhase ? old?.activity : nil) : nil,
+            acknowledgedAt: phase == .done && samePhase ? old?.acknowledgedAt : nil
         )
     }
 
@@ -300,12 +380,17 @@ struct SessionLedger: Codable {
         return ordered.first(where: { $0.needsAttention })
             ?? ordered.first(where: { $0.id == pin })
             ?? ordered.first(where: { $0.phase == .working })
+            ?? ordered.filter { $0.acknowledgedAt == nil }.max { $0.updated < $1.updated }
             ?? ordered.max { $0.updated < $1.updated }
     }
 
-    private static func ordered(_ first: Session, _ second: Session) -> Bool {
-        let firstPriority = first.phase == .waiting && !first.needsAttention ? Phase.ready.priority : first.phase.priority
-        let secondPriority = second.phase == .waiting && !second.needsAttention ? Phase.ready.priority : second.phase.priority
+    static func ordered(_ first: Session, _ second: Session) -> Bool {
+        func priority(_ s: Session) -> Int {
+            if s.phase == .done && s.acknowledgedAt != nil { return 4 }
+            return s.phase == .waiting && !s.needsAttention ? Phase.ready.priority : s.phase.priority
+        }
+        let firstPriority = priority(first)
+        let secondPriority = priority(second)
         if firstPriority != secondPriority { return firstPriority < secondPriority }
         if first.needsAttention, second.needsAttention, first.phaseSince != second.phaseSince { return first.phaseSince < second.phaseSince }
         if first.updated != second.updated { return first.updated > second.updated }
@@ -316,6 +401,22 @@ struct SessionLedger: Codable {
 struct SessionStore {
     let directory: URL
     private var snapshot: URL { directory.appendingPathComponent("sessions.json") }
+
+    // Atomic writes replace the inode. Check metadata before decoding JSON,
+    // including during the idle polling fallback.
+    struct Revision: Equatable {
+        var inode: UInt64
+        var size: UInt64
+        var modified: Date
+    }
+
+    func revision() -> Revision? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: snapshot.path),
+              let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value,
+              let size = (attrs[.size] as? NSNumber)?.uint64Value,
+              let modified = attrs[.modificationDate] as? Date else { return nil }
+        return Revision(inode: inode, size: size, modified: modified)
+    }
 
     init(directory: URL? = nil) {
         let override = ProcessInfo.processInfo.environment["IAT_STATE_DIR"]
@@ -332,6 +433,14 @@ struct SessionStore {
 
     func record(_ event: SessionEvent) throws {
         try modify { $0.apply(event) }
+    }
+
+    func observeQuota(_ quota: ProviderQuota, for harness: Harness) throws {
+        try modify { $0.observeQuota(quota, for: harness) }
+    }
+
+    func acknowledge(_ session: Session) throws -> Bool {
+        try modify { $0.acknowledge(session) }
     }
 
     func dismissAlert(_ session: Session) throws -> Bool {
@@ -356,35 +465,52 @@ struct SessionStore {
     }
 }
 
-enum DemoScenario: Int {
-    case sonnet, codex, approval
+enum DemoScenario: Int, CaseIterable {
+    case sonnet, codex, approval, thinking, reading, finished, failed
 
-    var pinnedSession: String { self == .codex ? "demo:codex" : "demo:claude" }
-    private static let startedAt = Date().addingTimeInterval(-420)
-
-    var next: DemoScenario {
+    var pinnedSession: String {
         switch self {
-        case .sonnet: .codex
-        case .codex: .approval
-        case .approval: .sonnet
+        case .codex, .finished, .failed: "demo:codex"
+        default: "demo:claude"
         }
     }
+    private static let demoTime = Date()
+    private static let startedAt = demoTime.addingTimeInterval(-420)
 
-    var sessions: [Session] {
-        let time = Self.startedAt.addingTimeInterval(Double(rawValue))
+    var next: DemoScenario {
+        Self(rawValue: (rawValue + 1) % Self.allCases.count) ?? .sonnet
+    }
+
+    var sessions: [Session] { sessions(at: Self.demoTime) }
+
+    func sessions(at time: Date) -> [Session] {
+        let codexPhase: Phase
+        switch self {
+        case .approval: codexPhase = .waiting
+        case .codex: codexPhase = .working
+        case .failed: codexPhase = .failed
+        default: codexPhase = .done
+        }
+        let claudePhase: Phase = self == .codex || self == .finished || self == .failed ? .ready : .working
+        let activity: AgentActivity = self == .thinking ? .thinking : self == .reading ? .reading : .editing
         return [
-            Session(id: "demo:codex", harness: .codex, phase: self == .approval ? .waiting : self == .codex ? .working : .done,
-                    phaseSince: time, updated: time, model: "gpt-6.1-sol", project: "Website", destination: nil,
+            Session(id: "demo:codex", harness: .codex, phase: codexPhase,
+                    phaseSince: time, updated: time, model: "gpt-6.3-astra", project: "Website", destination: nil,
                     usage: UsageStats(context: ContextStats(used: 58_200, capacity: 272_000), sessionTokens: 296_000,
                                       limits: [
                                         UsageLimit(windowMinutes: 300, usedPercent: 24, resetsAt: time.addingTimeInterval(7200)),
                                         UsageLimit(windowMinutes: 10080, usedPercent: 39, resetsAt: time.addingTimeInterval(259_200))
                                       ]),
-                    startedAt: Self.startedAt),
-            Session(id: "demo:claude", harness: .claude, phase: self == .codex ? .done : .working,
+                    startedAt: Self.startedAt, activity: self == .codex ? .terminal : nil),
+            Session(id: "demo:claude", harness: .claude, phase: claudePhase,
                     phaseSince: time, updated: time, model: "claude-sonnet-5", project: "API", destination: nil,
                     usage: UsageStats(context: ContextStats(used: 27_400, capacity: 128_000), requestTokens: 28_032),
-                    startedAt: Self.startedAt)
+                    startedAt: Self.startedAt, activity: claudePhase == .working ? activity : nil),
+            Session(id: "demo:codex-two", harness: .codex, phase: .ready, phaseSince: time, updated: time,
+                    model: "gpt-6.2-sol", project: "Tests", destination: nil, startedAt: Self.startedAt),
+            Session(id: "demo:claude-two", harness: .claude, phase: .done, phaseSince: time, updated: time,
+                    model: "claude-opus-5", project: "Docs", destination: nil, startedAt: Self.startedAt,
+                    acknowledgedAt: time)
         ]
     }
 }

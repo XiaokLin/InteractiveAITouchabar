@@ -8,6 +8,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
 swiftc -module-cache-path "$scratch/modules" \
+    Sources/InteractiveAITouchabar/TouchBarPresentationPolicy.swift \
     Sources/InteractiveAITouchabar/UsageStats.swift \
     Sources/InteractiveAITouchabar/Sessions.swift \
     Sources/InteractiveAITouchabar/Hooks.swift \

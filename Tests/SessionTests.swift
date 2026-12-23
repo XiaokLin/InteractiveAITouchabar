@@ -20,7 +20,117 @@ struct SessionTests {
         try tests.testStaleApprovalAndLocalDismissal()
         try tests.testMascotTracksServingModelAndPhase()
         tests.testNewlyOpenedSessionCanReplaceAnOlderFinishedSession()
-        print("16 session tests passed.")
+        tests.testTouchBarPresentationOnEnableAndActivity()
+        try tests.testActivityCategoriesAndWaitingState()
+        try tests.testIndependentQuotaCacheOrderingAndPersistence()
+        try tests.testCodexQuotaReadsTimestampNotFileModification()
+        try tests.testSeenSessionsDeprioritizedAndResetOnNewTurn()
+        tests.testDisplayModeCycle()
+        print("22 session and presentation tests passed.")
+    }
+
+    private func testTouchBarPresentationOnEnableAndActivity() {
+        var policy = TouchBarPresentationPolicy()
+        precondition(!policy.shouldPresent(activityChanged: true, active: true, autoExpand: true, demo: false))
+        policy.enabled()
+        precondition(policy.shouldPresent(activityChanged: false, active: false, autoExpand: false, demo: false))
+        precondition(policy.shouldPresent(activityChanged: false, active: true, autoExpand: false, demo: true))
+        policy.didRequest()
+        precondition(!policy.shouldPresent(activityChanged: false, active: true, autoExpand: true, demo: false))
+        precondition(!policy.shouldPresent(activityChanged: true, active: true, autoExpand: false, demo: false))
+        precondition(!policy.shouldPresent(activityChanged: true, active: true, autoExpand: true, demo: true))
+        precondition(policy.shouldPresent(activityChanged: true, active: true, autoExpand: true, demo: false))
+        policy.disabled()
+        precondition(!policy.shouldPresent(activityChanged: true, active: true, autoExpand: true, demo: false))
+        policy.enabled()
+        precondition(policy.shouldPresent(activityChanged: false, active: false, autoExpand: false, demo: false))
+    }
+
+    private func testActivityCategoriesAndWaitingState() throws {
+        var ledger = SessionLedger()
+        func event(_ name: String, _ tool: String?, _ delta: Double) throws -> SessionEvent {
+            var fields: [String: Any] = ["session_id": "a", "hook_event_name": name,
+                                         "tool_use_id": "tool-a", "tool_input": ["command": "private command"]]
+            if let tool { fields["tool_name"] = tool }
+            return try require(Hooks.event(.claude, fields, environment: [:], time: time.addingTimeInterval(delta)))
+        }
+        ledger.apply(try event("UserPromptSubmit", nil, 0))
+        precondition(ledger.sessions["claude:a"]?.activity == .thinking)
+        ledger.apply(try event("PreToolUse", "Edit", 1))
+        precondition(ledger.sessions["claude:a"]?.activity == .editing)
+        ledger.apply(try event("PermissionRequest", "Edit", 2))
+        ledger.apply(try event("PreToolUse", "Read", 3))
+        precondition(ledger.sessions["claude:a"]?.needsAttention == true)
+        var unrelated = try event("PostToolUse", "Read", 3.5)
+        unrelated.completedToolID = "tool-b"
+        ledger.apply(unrelated)
+        precondition(ledger.sessions["claude:a"]?.needsAttention == true)
+        ledger.apply(try event("PostToolUse", "Edit", 4))
+        precondition(ledger.sessions["claude:a"]?.activity == .thinking)
+        ledger.apply(try event("PreToolUse", "Bash", 5))
+        precondition(ledger.sessions["claude:a"]?.activity == .terminal)
+        ledger.apply(try event("PreToolUse", "AskUserQuestion", 6))
+        precondition(ledger.sessions["claude:a"]?.needsAttention == true)
+        let snapshot = String(decoding: try JSONEncoder().encode(ledger), as: UTF8.self)
+        precondition(!snapshot.contains("private command"))
+        let codex = try require(Hooks.event(.codex, ["session_id": "c", "hook_event_name": "PreToolUse", "tool_name": "apply_patch"], environment: [:], time: time))
+        precondition(codex.activity == .editing)
+    }
+
+    private func testIndependentQuotaCacheOrderingAndPersistence() throws {
+        let short = UsageLimit(windowMinutes: 300, usedPercent: 91, resetsAt: time.addingTimeInterval(1000))
+        let weekly = UsageLimit(windowMinutes: 10080, usedPercent: 20, resetsAt: time.addingTimeInterval(2000))
+        let c = ProviderQuota(limits: [short, weekly], observedAt: time, source: .codexRollout)
+        let a = ProviderQuota(limits: [weekly], observedAt: time.addingTimeInterval(10), source: .statusLine)
+        var ledger = SessionLedger()
+        ledger.observeQuota(c, for: .codex)
+        ledger.observeQuota(a, for: .claude)
+        ledger.observeQuota(ProviderQuota(limits: [weekly], observedAt: time.addingTimeInterval(-10), source: .codexRollout), for: .codex)
+        precondition(ledger.quotas["codex"] == c && ledger.quotas["claude"] == a)
+        ledger.prune(at: time.addingTimeInterval(24 * 60 * 60))
+        let data = try JSONEncoder().encode(ledger)
+        let restored = try JSONDecoder().decode(SessionLedger.self, from: data)
+        precondition(restored.quotas["codex"] == c)
+        precondition(restored.visible(at: time).isEmpty)
+        precondition(!c.stale(at: time.addingTimeInterval(10)))
+        precondition(c.stale(at: time.addingTimeInterval(901)))
+        precondition(c.stale(at: time.addingTimeInterval(1001)))
+        precondition(c.sortedLimits().first?.remainingPercent == 9)
+    }
+
+    private func testCodexQuotaReadsTimestampNotFileModification() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let stamp = Date().addingTimeInterval(-7200)
+        let formatter = ISO8601DateFormatter()
+        let date = formatter.string(from: stamp)
+        let line = """
+        {"timestamp":"\(date)","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":77,"resets_at":2000000000}}}}
+        """
+        try line.write(to: file, atomically: true, encoding: .utf8)
+        let quota = try require(Hooks.latestCodexQuota(at: file))
+        precondition(abs(quota.observedAt.timeIntervalSince(stamp)) < 1.1)
+        precondition(quota.limits.first?.remainingPercent == 23)
+        precondition(quota.stale(at: Date()))
+    }
+
+    private func testSeenSessionsDeprioritizedAndResetOnNewTurn() throws {
+        var ledger = SessionLedger()
+        ledger.apply(SessionEvent(harness: .codex, sessionID: "done", change: .phase(.done), time: time))
+        ledger.apply(SessionEvent(harness: .claude, sessionID: "ready", change: .phase(.ready), time: time.addingTimeInterval(-1)))
+        let finished = try require(ledger.sessions["codex:done"])
+        precondition(ledger.acknowledge(finished, at: time.addingTimeInterval(1)))
+        precondition(SessionLedger.focus(ledger.visible(at: time.addingTimeInterval(1)), pin: nil)?.id == "claude:ready")
+        precondition(!ledger.acknowledge(finished, at: time.addingTimeInterval(2)))
+        ledger.apply(SessionEvent(harness: .codex, sessionID: "done", change: .phase(.working), time: time.addingTimeInterval(3)))
+        precondition(ledger.sessions["codex:done"]?.acknowledgedAt == nil)
+        precondition(SessionLedger.focus(ledger.visible(at: time.addingTimeInterval(3)), pin: nil)?.id == "codex:done")
+    }
+
+    private func testDisplayModeCycle() {
+        precondition(TouchBarMode.activity.next == .usage)
+        precondition(TouchBarMode.usage.next == .minimal)
+        precondition(TouchBarMode.minimal.next == .activity)
     }
 
     private func require<T>(_ value: T?, line: UInt = #line) throws -> T {

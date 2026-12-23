@@ -47,6 +47,25 @@ struct UsageLimit: Codable, Equatable {
     }
 }
 
+// Provider-wide last observation; never add or blend quotas from sessions.
+// A local report is not proof of identity across separate signed-in accounts.
+struct ProviderQuota: Codable, Equatable {
+    enum Source: String, Codable { case statusLine, codexRollout }
+    var limits: [UsageLimit]
+    var observedAt: Date
+    var source: Source
+
+    func stale(at now: Date) -> Bool {
+        now.timeIntervalSince(observedAt) > 15 * 60 || limits.contains { $0.resetsAt.map { $0 <= now } ?? false }
+    }
+
+    func sortedLimits() -> [UsageLimit] { limits.sorted { $0.windowMinutes < $1.windowMinutes } }
+
+    func freshness(at now: Date) -> String {
+        (stale(at: now) ? "Stale · " : "Updated ") + compactDuration(max(0, now.timeIntervalSince(observedAt))) + " ago"
+    }
+}
+
 struct UsageStats: Codable, Equatable {
     var context: ContextStats?
     var sessionTokens: Int?

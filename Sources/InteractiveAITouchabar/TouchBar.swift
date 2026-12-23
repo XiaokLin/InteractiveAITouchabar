@@ -1,6 +1,7 @@
 import AppKit
 import ObjectiveC.runtime
 import QuartzCore
+import IOKit
 
 enum ModelLogo {
     private static let images: [String: NSImage] = {
@@ -25,69 +26,245 @@ enum ModelLogo {
     }
 }
 
-// The persistent Control Strip and expanded bar use the private API bridge
-// from touchbar-claude. See NOTICE.
-final class TouchBar: NSObject, NSTouchBarDelegate {
-    var onOpen: (() -> Void)?
+// The global Touch Bar requires private AppKit/DFR APIs. The original bridge
+// adapts touchbar-claude (see NOTICE). Prefer the placement-aware modal API,
+// and fall back to the older selector where necessary.
+private enum TouchBarBridge {
+    private static let framework = dlopen(
+        "/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation", RTLD_NOW)
+
+    private static let presence: (@convention(c) (CFString, Bool) -> Void)? = {
+        guard let framework, let symbol = dlsym(framework, "DFRElementSetControlStripPresenceForIdentifier")
+        else { return nil }
+        return unsafeBitCast(symbol, to: (@convention(c) (CFString, Bool) -> Void).self)
+    }()
+
+    private static let placementSelectors = [
+        "presentSystemModalTouchBar:placement:systemTrayItemIdentifier:",
+        "presentSystemModalFunctionBar:placement:systemTrayItemIdentifier:"
+    ]
+    private static let legacySelectors = [
+        "presentSystemModalTouchBar:systemTrayItemIdentifier:",
+        "presentSystemModalFunctionBar:systemTrayItemIdentifier:"
+    ]
+
+    static var hardwareDetected: Bool {
+        // The HID product is also used on Apple silicon; older Intel Macs may
+        // expose AppleEmbeddedDFR. An absent match is diagnostic, not a veto.
+        if let matching = IOServiceMatching("IOHIDDevice") {
+            let key = "Product" as CFString
+            let value = "TouchBarUserDevice" as CFString
+            CFDictionarySetValue(matching, Unmanaged.passUnretained(key).toOpaque(),
+                                 Unmanaged.passUnretained(value).toOpaque())
+            var iterator: io_iterator_t = 0
+            if IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS {
+                defer { IOObjectRelease(iterator) }
+                let service = IOIteratorNext(iterator)
+                if service != IO_OBJECT_NULL {
+                    IOObjectRelease(service)
+                    return true
+                }
+            }
+        }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleEmbeddedDFR"))
+        guard service != IO_OBJECT_NULL else { return false }
+        IOObjectRelease(service)
+        return true
+    }
+
+    static var supported: Bool {
+        presence != nil && class_getClassMethod(NSTouchBarItem.self, NSSelectorFromString("addSystemTrayItem:")) != nil
+            && (placementSelectors + legacySelectors).contains {
+                class_getClassMethod(NSTouchBar.self, NSSelectorFromString($0)) != nil
+            }
+    }
+
+    static func diagnostics() -> String {
+        let available = (placementSelectors + legacySelectors).filter {
+            class_getClassMethod(NSTouchBar.self, NSSelectorFromString($0)) != nil
+        }
+        return [
+            "macOS: " + ProcessInfo.processInfo.operatingSystemVersionString,
+            "Touch Bar hardware match: " + (hardwareDetected ? "yes" : "not detected"),
+            "DFR presence symbol: " + (presence != nil ? "available" : "unavailable"),
+            "Tray registration: " + (class_getClassMethod(NSTouchBarItem.self, NSSelectorFromString("addSystemTrayItem:")) != nil ? "available" : "unavailable"),
+            "Modal selectors: " + (available.isEmpty ? "none" : available.joined(separator: ", ")),
+            "Note: API availability cannot confirm what is physically shown."
+        ].joined(separator: "\n")
+    }
+
+    static func register(_ item: NSTouchBarItem) -> Bool {
+        let selector = NSSelectorFromString("addSystemTrayItem:")
+        guard let method = class_getClassMethod(NSTouchBarItem.self, selector) else { return false }
+        typealias Call = @convention(c) (AnyClass, Selector, NSTouchBarItem) -> Void
+        unsafeBitCast(method_getImplementation(method), to: Call.self)(NSTouchBarItem.self, selector, item)
+        return true
+    }
+
+    @discardableResult
+    static func unregister(_ item: NSTouchBarItem) -> Bool {
+        let selector = NSSelectorFromString("removeSystemTrayItem:")
+        guard let method = class_getClassMethod(NSTouchBarItem.self, selector) else { return false }
+        typealias Call = @convention(c) (AnyClass, Selector, NSTouchBarItem) -> Void
+        unsafeBitCast(method_getImplementation(method), to: Call.self)(NSTouchBarItem.self, selector, item)
+        return true
+    }
+
+    static func setPresence(_ identifier: NSTouchBarItem.Identifier, _ enabled: Bool) {
+        presence?(identifier.rawValue as CFString, enabled)
+    }
+
+    @discardableResult
+    static func present(_ bar: NSTouchBar, anchor: NSTouchBarItem.Identifier) -> Bool {
+        for name in placementSelectors {
+            let selector = NSSelectorFromString(name)
+            guard let method = class_getClassMethod(NSTouchBar.self, selector) else { continue }
+            typealias Call = @convention(c) (AnyClass, Selector, NSTouchBar, Int64, NSString) -> Void
+            // Placement 0 occupies the app area, retaining system controls.
+            unsafeBitCast(method_getImplementation(method), to: Call.self)(
+                NSTouchBar.self, selector, bar, 0, anchor.rawValue as NSString)
+            return true
+        }
+        for name in legacySelectors {
+            let selector = NSSelectorFromString(name)
+            guard let method = class_getClassMethod(NSTouchBar.self, selector) else { continue }
+            typealias Call = @convention(c) (AnyClass, Selector, NSTouchBar, NSString) -> Void
+            unsafeBitCast(method_getImplementation(method), to: Call.self)(
+                NSTouchBar.self, selector, bar, anchor.rawValue as NSString)
+            return true
+        }
+        return false
+    }
+
+    static func close(_ bar: NSTouchBar, dismiss: Bool) {
+        for verb in (dismiss ? ["dismiss", "minimize"] : ["minimize"]) {
+            for suffix in ["SystemModalTouchBar:", "SystemModalFunctionBar:"] {
+                let selector = NSSelectorFromString(verb + suffix)
+                guard let method = class_getClassMethod(NSTouchBar.self, selector) else { continue }
+                typealias Call = @convention(c) (AnyClass, Selector, NSTouchBar) -> Void
+                unsafeBitCast(method_getImplementation(method), to: Call.self)(NSTouchBar.self, selector, bar)
+                return
+            }
+        }
+    }
+}
+
+final class TouchBar: NSObject {
+    var onOpen: ((Session?) -> Void)?
+    var onModeChange: ((TouchBarMode) -> Void)?
     var onFallback: (() -> Void)?
+    static var hardwareDetected: Bool { TouchBarBridge.hardwareDetected }
+    static func diagnostics() -> String { TouchBarBridge.diagnostics() }
+
     private let identifier = NSTouchBarItem.Identifier("com.interactiveaitouchabar.control-strip")
     private let detailsID = NSTouchBarItem.Identifier("com.interactiveaitouchabar.details")
     private let openID = NSTouchBarItem.Identifier("com.interactiveaitouchabar.open")
+    private let modeID = NSTouchBarItem.Identifier("com.interactiveaitouchabar.mode")
+    private lazy var modeButton = NSButton(title: "Mode", target: self, action: #selector(cycleMode))
+    private var sleepObserver: NSObjectProtocol?
+    private var screenSleeping = false
     private let mascot = TouchBarMascot()
     private lazy var chip = TouchBarChip(mascot: mascot)
     private lazy var details = TouchBarDetails(mascot: mascot)
     private var item: NSCustomTouchBarItem?
     private var visible = false
+    private var presentation = TouchBarPresentationPolicy()
     private var animationTimer: Timer?
+    private var presenceTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
     private lazy var expanded: NSTouchBar = {
         let bar = NSTouchBar()
-        bar.delegate = self
-        bar.defaultItemIdentifiers = [detailsID, openID]
+        let detailsItem = NSCustomTouchBarItem(identifier: detailsID)
+        detailsItem.view = details
+        let openItem = NSCustomTouchBarItem(identifier: openID)
+        openItem.view = NSButton(title: "Open", target: self, action: #selector(openSession))
+        let modeItem = NSCustomTouchBarItem(identifier: modeID)
+        modeItem.view = modeButton
+        details.onOpen = { [weak self] session in self?.onOpen?(session) }
+        details.onInspectionChanged = { [weak self] in self?.updateModeButton() }
+        bar.templateItems = [detailsItem, modeItem, openItem]
+        bar.defaultItemIdentifiers = [detailsID, modeID, openID]
         bar.principalItemIdentifier = detailsID
         return bar
     }()
 
-    private static let presence: (@convention(c) (CFString, Bool) -> Void)? = {
-        let path = "/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation"
-        guard let framework = dlopen(path, RTLD_LAZY),
-              let symbol = dlsym(framework, "DFRElementSetControlStripPresenceForIdentifier") else { return nil }
-        return unsafeBitCast(symbol, to: (@convention(c) (CFString, Bool) -> Void).self)
-    }()
-
     func setVisible(_ enabled: Bool) -> Bool {
         guard enabled != visible else { return true }
-        guard let presence = Self.presence else { return false }
-        if enabled, item == nil {
-            let selector = NSSelectorFromString("addSystemTrayItem:")
-            guard let method = class_getClassMethod(NSTouchBarItem.self, selector) else { return false }
-            let add = unsafeBitCast(method_getImplementation(method),
-                                    to: (@convention(c) (AnyClass, Selector, NSTouchBarItem) -> Void).self)
-            let newItem = NSCustomTouchBarItem(identifier: identifier)
-            chip.onTap = { [weak self] in self?.showDetails() }
-            chip.onHold = { [weak self] in self?.openSession() }
-            newItem.view = chip
-            add(NSTouchBarItem.self, selector, newItem)
-            item = newItem
-        }
-        if !enabled { minimizeDetails() }
-        presence(identifier.rawValue as CFString, enabled)
-        visible = enabled
         if enabled {
+            guard TouchBarBridge.supported else { return false }
+            if item == nil {
+                let newItem = NSCustomTouchBarItem(identifier: identifier)
+                chip.onTap = { [weak self] in _ = self?.showDetails() }
+                chip.onHold = { [weak self] in guard let self else { return }; onOpen?(chip.session) }
+                newItem.view = chip
+                guard TouchBarBridge.register(newItem) else { return false }
+                item = newItem
+            }
+            visible = true
+            presentation.enabled()
+            TouchBarBridge.setPresence(identifier, true)
             let timer = Timer(timeInterval: 1.0 / 24, repeats: true) { [weak self] _ in
-                guard let self, mascot.animates, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-                chip.needsDisplay = true
-                if details.window != nil { details.needsDisplay = true }
+                guard let self, !screenSleeping, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+                // The Touch Bar host can vend views outside an ordinary
+                // on-screen window; let AppKit skip invisible drawing itself.
+                if mascot.animates, details.window?.isVisible != true { chip.needsDisplay = true }
+                if details.showsMascot { details.needsDisplay = true }
             }
             RunLoop.main.add(timer, forMode: .common)
             animationTimer = timer
+            let heartbeat = Timer(timeInterval: 45, repeats: true) { [weak self] _ in
+                self?.refreshPresence()
+            }
+            RunLoop.main.add(heartbeat, forMode: .common)
+            presenceTimer = heartbeat
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                self?.screenSleeping = false
+                self?.refreshPresence()
+                self?.tick()
+            }
+            sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main
+            ) { [weak self] _ in self?.screenSleeping = true }
         } else {
+            visible = false
+            presentation.disabled()
+            TouchBarBridge.close(expanded, dismiss: true)
+            TouchBarBridge.setPresence(identifier, false)
+            if let item, TouchBarBridge.unregister(item) { self.item = nil }
             animationTimer?.invalidate()
             animationTimer = nil
+            presenceTimer?.invalidate()
+            presenceTimer = nil
+            if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+            wakeObserver = nil
+            if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
+            sleepObserver = nil
+            screenSleeping = false
         }
         return true
     }
 
-    func update(session: Session?, attention: Int, demo: Bool, expandOnActivity: Bool) {
+    private func refreshPresence() {
+        guard visible else { return }
+        TouchBarBridge.setPresence(identifier, true)
+    }
+
+    // Explicit recovery from the menu does not depend on a hidden tray button,
+    // a hook event, or a change of mood.
+    @discardableResult
+    func showDetails(showFallback: Bool = true) -> Bool {
+        guard visible else { return false }
+        refreshPresence()
+        presentation.didRequest()
+        let requested = TouchBarBridge.present(expanded, anchor: identifier)
+        if !requested && showFallback { onFallback?() }
+        return requested
+    }
+
+    func update(session: Session?, sessions: [Session], quotas: [String: ProviderQuota],
+                mode: TouchBarMode, quotaWarning: Int, attention: Int, demo: Bool, expandOnActivity: Bool) {
         let activityChanged = mascot.update(session: session)
         chip.session = session
         chip.attention = attention
@@ -96,53 +273,39 @@ final class TouchBar: NSObject, NSTouchBarDelegate {
         let label = session.map { "\($0.modelName), \($0.phaseLabel)" } ?? "No active AI sessions"
         let accessibilityLabel = demo ? "Demo, " + label : label
         chip.setAccessibilityLabel(accessibilityLabel)
-        details.session = session
-        details.demo = demo
-        details.setAccessibilityLabel(accessibilityLabel)
+        details.update(focus: session, sessions: sessions, quotas: quotas, mode: mode, quotaWarning: quotaWarning, demo: demo)
+        updateModeButton()
         details.needsDisplay = true
-        if expandOnActivity, !demo, activityChanged, let session {
-            let activity = SessionMascot.motion(for: session, at: Date())
-            if activity == .working || activity == .waiting { showDetails(showFallback: false) }
+        let phase = session.map { SessionMascot.motion(for: $0, at: Date()) }
+        if presentation.shouldPresent(activityChanged: activityChanged,
+                                      active: phase == .working || phase == .waiting,
+                                      autoExpand: expandOnActivity, demo: demo) {
+            _ = showDetails(showFallback: false)
         }
     }
 
     func tick() {
-        if mascot.update(session: chip.session) { chip.needsDisplay = true }
-        if details.window != nil { details.needsDisplay = true }
-    }
-
-    func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier id: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
-        let item = NSCustomTouchBarItem(identifier: id)
-        switch id {
-        case detailsID: item.view = details
-        case openID: item.view = NSButton(title: "Open", target: self, action: #selector(openSession))
-        default: return nil
+        if mascot.update(session: chip.session) {
+            chip.needsDisplay = true
+            details.needsDisplay = true
         }
-        return item
+        if visible, !screenSleeping { details.needsDisplay = true }
     }
 
-    private func showDetails(showFallback: Bool = true) {
-        let selector = NSSelectorFromString("presentSystemModalTouchBar:systemTrayItemIdentifier:")
-        guard let method = class_getClassMethod(NSTouchBar.self, selector) else {
-            if showFallback { onFallback?() }
-            return
+    private func updateModeButton() {
+        modeButton.title = details.inspectedID == nil ? details.mode.title : "Back"
+    }
+
+    @objc private func cycleMode() {
+        if details.inspectedID != nil {
+            details.clearInspection()
+        } else {
+            onModeChange?(details.mode.next)
         }
-        let show = unsafeBitCast(method_getImplementation(method),
-                                 to: (@convention(c) (AnyClass, Selector, NSTouchBar, NSString) -> Void).self)
-        show(NSTouchBar.self, selector, expanded, identifier.rawValue as NSString)
-    }
-
-    private func minimizeDetails() {
-        let selector = NSSelectorFromString("minimizeSystemModalTouchBar:")
-        guard let method = class_getClassMethod(NSTouchBar.self, selector) else { return }
-        let minimize = unsafeBitCast(method_getImplementation(method),
-                                     to: (@convention(c) (AnyClass, Selector, NSTouchBar) -> Void).self)
-        minimize(NSTouchBar.self, selector, expanded)
     }
 
     @objc private func openSession() {
-        minimizeDetails()
-        onOpen?()
+        onOpen?(details.inspectedSession ?? chip.session)
     }
 }
 
@@ -151,6 +314,7 @@ private final class TouchBarMascot {
     private var sessionID: String?
     private var phase = Phase.ready
     private var phaseSince: Date?
+    private var activity: AgentActivity?
     private var animationStart = CACurrentMediaTime()
 
     var animates: Bool { character != nil }
@@ -160,11 +324,12 @@ private final class TouchBarMascot {
         let character = session.flatMap(SessionMascot.init(session:))
         let phase = session.map { SessionMascot.motion(for: $0, at: Date()) } ?? .ready
         guard character != self.character || session?.id != sessionID || phase != self.phase
-            || session?.phaseSince != phaseSince else { return false }
+            || session?.phaseSince != phaseSince || session?.activity != activity else { return false }
         self.character = character
         sessionID = session?.id
         self.phase = phase
         phaseSince = session?.phaseSince
+        activity = session?.activity
         animationStart = CACurrentMediaTime()
         return true
     }
@@ -173,7 +338,14 @@ private final class TouchBarMascot {
         guard let character, let graphics = NSGraphicsContext.current?.cgContext else { return false }
         let mood: Mood
         switch phase {
-        case .working: mood = .working
+        case .working:
+            switch activity {
+            case .thinking: mood = .thinking
+            case .terminal: mood = .terminal
+            case .reading: mood = .reading
+            case .editing, .tool, nil: mood = .working
+            }
+        case .failed: mood = .error
         case .waiting: mood = .waiting
         case .done: mood = .done
         default: mood = .idle
@@ -203,6 +375,7 @@ private final class TouchBarChip: NSView, NSGestureRecognizerDelegate {
         super.init(frame: NSRect(x: 0, y: 0, width: 64, height: 30))
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
+        widthAnchor.constraint(equalToConstant: 64).isActive = true
 
         let tap = NSClickGestureRecognizer(target: self, action: #selector(tapped))
         tap.allowedTouchTypes = .direct
@@ -260,62 +433,256 @@ private final class TouchBarChip: NSView, NSGestureRecognizerDelegate {
     }
 }
 
-private final class TouchBarDetails: NSView {
-    var session: Session?
-    var demo = false
-    private let mascot: TouchBarMascot
+// Direct-touch session chips have separate tap and hold actions. The same
+// session rows are available in the menu for keyboard/accessibility fallback.
+private final class BarSessionButton: NSView, NSGestureRecognizerDelegate {
+    var session: Session? { didSet {
+        setAccessibilityLabel(session.map { $0.title + ", " + $0.harness.name + ", " + $0.phaseLabel } ?? "Session")
+        needsDisplay = true
+    } }
+    var primary = false
+    var onOpen: ((Session) -> Void)?
+    var onInspect: ((Session) -> Void)?
 
-    init(mascot: TouchBarMascot) {
-        self.mascot = mascot
-        super.init(frame: NSRect(x: 0, y: 0, width: 590, height: 30))
+    override init(frame: NSRect) {
+        super.init(frame: frame)
         setAccessibilityElement(true)
-        setAccessibilityRole(.staticText)
+        setAccessibilityRole(.button)
+        let tap = NSClickGestureRecognizer(target: self, action: #selector(tapped))
+        tap.allowedTouchTypes = .direct
+        tap.delegate = self
+        addGestureRecognizer(tap)
+        let hold = NSPressGestureRecognizer(target: self, action: #selector(held(_:)))
+        hold.allowedTouchTypes = .direct
+        hold.minimumPressDuration = 0.45
+        addGestureRecognizer(hold)
     }
 
     required init?(coder: NSCoder) { nil }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: 590, height: 30) }
+    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
+                           shouldRequireFailureOf otherGestureRecognizer: NSGestureRecognizer) -> Bool {
+        otherGestureRecognizer is NSPressGestureRecognizer
+    }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let session else {
-            drawText("No active AI sessions", at: NSRect(x: 8, y: 7, width: 570, height: 16), size: 12)
-            return
-        }
+        guard let session else { return }
+        let tint = sessionColor(session)
+        tint.withAlphaComponent(0.14).setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 5, yRadius: 5).fill()
         let mark = ModelMark(session: session)
-        if !mascot.draw(in: NSRect(x: 2, y: 0, width: 73, height: 30), compact: false),
-           let logo = ModelLogo.image(for: mark) {
-            logo.draw(in: NSRect(x: 24, y: 5, width: 20, height: 20))
+        ModelLogo.image(for: mark)?.draw(in: NSRect(x: 5, y: 8, width: 14, height: 14))
+        let status = session.acknowledgedAt == nil ? session.phase.indicator : "·"
+        let label = primary ? session.phaseLabel : session.harness.name
+        drawText(status + " " + label, at: NSRect(x: 23, y: 15, width: bounds.width - 26, height: 13),
+                 size: 9, color: tint, bold: true)
+        drawText(session.title, at: NSRect(x: 23, y: 3, width: bounds.width - 26, height: 12), size: 9)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        tapped()
+        return session != nil
+    }
+
+    @objc private func tapped() { if let session { onOpen?(session) } }
+    @objc private func held(_ gesture: NSPressGestureRecognizer) {
+        if gesture.state == .began, let session { onInspect?(session) }
+    }
+}
+
+private func sessionColor(_ session: Session) -> NSColor {
+    if session.acknowledgedAt != nil { return .lightGray }
+    switch session.phase {
+    case .waiting: return session.needsAttention ? .systemOrange : .lightGray
+    case .working: return .systemCyan
+    case .done: return .systemGreen
+    case .failed: return .systemRed
+    case .ready, .interrupted: return .lightGray
+    }
+}
+
+private final class TouchBarDetails: NSView {
+    private(set) var mode = TouchBarMode.activity
+    private(set) var inspectedID: String?
+    var inspectedSession: Session? { sessions.first { $0.id == inspectedID } }
+    var showsMascot: Bool { mode != .usage || inspectedID != nil }
+    var primary = false
+    var onOpen: ((Session) -> Void)?
+    var onInspectionChanged: (() -> Void)?
+    private var focus: Session?
+    private var sessions: [Session] = []
+    private var quotas: [String: ProviderQuota] = [:]
+    private var demo = false
+    private var page = 0
+    private var quotaWarning = 10
+    private let mascot: TouchBarMascot
+    private let inspectionMascot = TouchBarMascot()
+    private let buttons = (0..<3).map { _ in BarSessionButton(frame: .zero) }
+    private lazy var more = NSButton(title: "›", target: self, action: #selector(nextPage))
+
+    init(mascot: TouchBarMascot) {
+        self.mascot = mascot
+        super.init(frame: NSRect(x: 0, y: 0, width: 520, height: 30))
+        widthAnchor.constraint(equalToConstant: 520).isActive = true
+        buttons[0].primary = true
+        for button in buttons {
+            button.onOpen = { [weak self] session in self?.onOpen?(session) }
+            button.onInspect = { [weak self] session in self?.inspect(session) }
+            addSubview(button)
         }
-        let now = Date()
-        let context = session.usage?.context
-        let left = context?.remainingLabel
-        let limits = session.usage?.activeLimits(at: now) ?? []
-        // A reset belongs to its own window. Never show a combined quota with
-        // the earliest reset of an unrelated window.
-        let quota = limits.first
-        if session.needsAttention {
-            column(x: 76, width: 174, title: "Approval required", detail: session.harness.name)
-            column(x: 252, width: 168, title: session.title, detail: session.modelName)
-            column(x: 423, width: 162, title: session.destination?.label ?? "Open agent manually",
-                   detail: "No action is approved here")
+        more.setAccessibilityLabel("More sessions")
+        addSubview(more)
+        layoutButtons()
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override var intrinsicContentSize: NSSize { NSSize(width: 520, height: 30) }
+
+    func update(focus: Session?, sessions: [Session], quotas: [String: ProviderQuota], mode: TouchBarMode,
+                quotaWarning: Int, demo: Bool) {
+        let focusChanged = self.focus?.id != focus?.id
+        let modeChanged = self.mode != mode || self.demo != demo
+        self.focus = focus
+        self.sessions = sessions.sorted(by: SessionLedger.ordered)
+        self.quotas = quotas
+        self.quotaWarning = quotaWarning
+        self.demo = demo
+        self.mode = mode
+        if modeChanged || (focusChanged && focus?.needsAttention == true) || (inspectedID != nil && inspectedSession == nil) {
+            inspectedID = nil
+            page = 0
+        }
+        if focusChanged { page = 0 }
+        if let inspectedSession { inspectionMascot.update(session: inspectedSession) }
+        layoutButtons()
+    }
+
+    func clearInspection() {
+        inspectedID = nil
+        layoutButtons()
+        onInspectionChanged?()
+        needsDisplay = true
+    }
+
+    private func inspect(_ session: Session) {
+        inspectedID = session.id
+        inspectionMascot.update(session: session)
+        layoutButtons()
+        onInspectionChanged?()
+        needsDisplay = true
+    }
+
+    private var others: [Session] { sessions.filter { $0.id != focus?.id } }
+    private var pageCount: Int { max(1, (others.count + 1) / 2) }
+
+    @objc private func nextPage() {
+        page = (page + 1) % pageCount
+        layoutButtons()
+    }
+
+    private func layoutButtons() {
+        let activityVisible = mode == .activity && inspectedID == nil
+        page = min(page, pageCount - 1)
+        let otherPage = Array(others.dropFirst(page * 2).prefix(2))
+        let displayed: [Session?] = [focus, otherPage.first, otherPage.dropFirst().first]
+        let frames = [NSRect(x: 61, y: 1, width: 159, height: 28),
+                      NSRect(x: 224, y: 1, width: 124, height: 28),
+                      NSRect(x: 352, y: 1, width: 124, height: 28)]
+        for i in buttons.indices {
+            buttons[i].frame = frames[i]
+            buttons[i].session = displayed[i]
+            buttons[i].isHidden = !activityVisible || displayed[i] == nil
+        }
+        more.frame = NSRect(x: 480, y: 1, width: 40, height: 28)
+        more.isHidden = !activityVisible || pageCount <= 1
+        more.title = "\(page + 1)/\(pageCount)"
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if let inspectedSession {
+            inspectionMascot.update(session: inspectedSession)
+            drawInspection(inspectedSession)
             return
         }
-        column(x: 76, width: 121, title: session.modelName,
-               detail: session.phase == .waiting ? session.phaseLabel : demo ? "Demo · " + session.harness.name : session.harness.name)
-        column(x: 201, width: 137, title: left ?? "Context",
-               detail: left == nil ? context?.display ?? "Unavailable" : (context?.display ?? "") + " context")
-        column(x: 341, width: 131, title: quota.map { $0.label + " " + $0.remaining } ?? "Plan limits",
-               detail: quota?.resetDescription(at: now) ?? (quota == nil ? "Unavailable" : "Reset unavailable"))
-        let total = session.usage?.sessionTokens.map { compactTokens($0) + " session tokens" }
-            ?? session.usage?.requestTokens.map { compactTokens($0) + " last request" }
-        column(x: 478, width: 107, title: compactDuration(session.elapsed(at: now)) + " elapsed",
-               detail: total ?? session.phaseLabel)
+        switch mode {
+        case .activity:
+            if let focus {
+                _ = mascot.draw(in: NSRect(x: 0, y: 0, width: 59, height: 30), compact: false)
+                if others.count < 2 {
+                    let x: CGFloat = others.isEmpty ? 230 : 356
+                    column(x: x, width: 519 - x,
+                           title: focus.usage?.context?.remainingLabel ?? focus.modelName,
+                           detail: focus.modelName + " · " + compactDuration(focus.elapsed(at: Date())))
+                }
+            } else {
+                drawText("Waiting for Codex or Claude Code", at: NSRect(x: 8, y: 7, width: 500, height: 16), size: 12)
+            }
+        case .minimal:
+            if let focus {
+                _ = mascot.draw(in: NSRect(x: 170, y: 0, width: 100, height: 30), compact: false)
+                ModelLogo.image(for: ModelMark(session: focus))?.draw(in: NSRect(x: 284, y: 7, width: 16, height: 16))
+                if focus.needsAttention {
+                    drawText("Needs you", at: NSRect(x: 305, y: 7, width: 100, height: 16), size: 11, color: .systemOrange)
+                }
+            } else {
+                drawText("No active session", at: NSRect(x: 175, y: 7, width: 210, height: 16), size: 11)
+            }
+        case .usage:
+            for (index, harness) in Harness.allCases.enumerated() {
+                drawQuota(harness, x: CGFloat(index) * 260)
+            }
+        }
+        if demo {
+            drawText("DEMO", at: NSRect(x: 3, y: 1, width: 56, height: 10), size: 7, color: .systemYellow, bold: true)
+        }
+    }
+
+    private func drawQuota(_ harness: Harness, x: CGFloat) {
+        let now = Date()
+        let quota = quotas[harness.rawValue]
+        let mark = ModelMark(harness.rawValue)
+        ModelLogo.image(for: mark)?.draw(in: NSRect(x: x + 3, y: 8, width: 14, height: 14))
+        let name = harness == .claude ? "Claude" : "Codex"
+        let stale = quota?.stale(at: now) == true
+        let attention = focus?.harness == harness && focus?.needsAttention == true
+        drawText(name + (attention ? " !" : stale ? " · stale" : ""), at: NSRect(x: x + 21, y: 16, width: 97, height: 12),
+                 size: 9, color: stale || attention ? .systemOrange : .white, bold: true)
+        guard let quota else {
+            drawText("Awaiting report", at: NSRect(x: x + 21, y: 3, width: 225, height: 12), size: 10, color: .lightGray)
+            return
+        }
+        let limits = Array(quota.sortedLimits().prefix(2))
+        for (i, limit) in limits.enumerated() {
+            let expired = limit.resetsAt.map { $0 <= now } ?? false
+            let offset = x + 120 + CGFloat(i) * 69
+            let title = limit.label.replacingOccurrences(of: " limit", with: "")
+            drawText(title + " " + (expired ? "—" : String(limit.remainingPercent) + "%"),
+                     at: NSRect(x: offset, y: 16, width: 68, height: 12), size: 9,
+                     color: expired || stale ? .lightGray : limit.remainingPercent <= quotaWarning ? .systemOrange : .white, bold: true)
+            drawText(expired ? "Refresh" : (limit.resetsAt.map { compactDuration($0.timeIntervalSince(now)) } ?? "No reset"),
+                     at: NSRect(x: offset, y: 3, width: 68, height: 12), size: 9, color: .lightGray)
+        }
+        drawText(quota.freshness(at: now), at: NSRect(x: x + 21, y: 3, width: 97, height: 12), size: 8, color: .lightGray)
+    }
+
+    private func drawInspection(_ session: Session) {
+        let now = Date()
+        _ = inspectionMascot.draw(in: NSRect(x: 1, y: 0, width: 58, height: 30), compact: true)
+        let context = session.usage?.context
+        let quota = quotas[session.harness.rawValue]?.sortedLimits().first
+        column(x: 61, width: 152, title: session.modelName, detail: session.phaseLabel + " · " + session.title)
+        column(x: 215, width: 112, title: context?.remainingLabel ?? "Context", detail: context?.display ?? "Unavailable")
+        let expired = quota?.resetsAt.map { $0 <= now } ?? false
+        let freshness = quotas[session.harness.rawValue]?.stale(at: now) == true
+        column(x: 330, width: 100, title: quota.map { $0.label + " " + (expired ? "—" : $0.remaining) } ?? "Plan limits",
+               detail: expired ? "Awaiting refresh" : freshness ? "Stale report" : quota?.resetDescription(at: now) ?? "Unavailable")
+        column(x: 432, width: 86, title: compactDuration(session.elapsed(at: now)), detail: session.needsAttention ? "Needs you" : "Session time")
     }
 
     private func column(x: CGFloat, width: CGFloat, title: String, detail: String) {
         drawText(title, at: NSRect(x: x, y: 15, width: width, height: 13), size: 10, bold: true)
-        drawText(detail, at: NSRect(x: x, y: 2, width: width, height: 13), size: 9,
-                 color: NSColor.white.withAlphaComponent(0.64))
+        drawText(detail, at: NSRect(x: x, y: 2, width: width, height: 13), size: 9, color: .lightGray)
     }
 }
 

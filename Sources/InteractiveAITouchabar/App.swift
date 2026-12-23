@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ServiceManagement
 
 @main
 enum InteractiveAITouchabar {
@@ -13,6 +14,10 @@ enum InteractiveAITouchabar {
                     Hooks.receive(harness)
                 }
             }
+            return
+        }
+        if arguments.first == "touchbar-diagnostics" {
+            print(TouchBar.diagnostics())
             return
         }
         if arguments.first == "status" {
@@ -39,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let state: AppState
     private let touchBar = TouchBar()
     private var timer: Timer?
+    private var quotaTimer: Timer?
 
     init(demo: Bool) {
         state = AppState(demo: demo)
@@ -53,15 +59,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = NSHostingController(rootView: SessionPanel(state: state))
 
         state.onChange = { [weak self] in self?.render() }
-        touchBar.onOpen = { [weak self] in
+        touchBar.onOpen = { [weak self] selected in
             guard let self else { return }
-            if let session = state.focus, session.destination != nil, !state.demo {
-                if !state.open(session) { showPopover() }
-            } else {
-                showPopover()
-            }
+            if let selected, let session = state.sessions.first(where: { $0.id == selected.id }),
+               !state.demo, state.open(session) { return }
+            showPopover()
         }
+        touchBar.onModeChange = { [weak self] mode in self?.state.setMode(mode) }
         touchBar.onFallback = { [weak self] in self?.showPopover() }
+        state.onShowTouchBar = { [weak self] in
+            guard let self else { return false }
+            return touchBar.showDetails()
+        }
         state.refresh()
         state.checkConnections()
         render()
@@ -72,11 +81,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+        let usageTimer = Timer(timeInterval: 5 * 60, repeats: true) { [weak self] _ in
+            self?.state.refreshQuotas(manual: false)
+        }
+        RunLoop.main.add(usageTimer, forMode: .common)
+        quotaTimer = usageTimer
+        state.refreshQuotas(manual: false)
         if state.demo { DispatchQueue.main.async { [weak self] in self?.showPopover() } }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        quotaTimer?.invalidate()
         _ = touchBar.setVisible(false)
     }
 
@@ -87,6 +103,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showPopover() {
         guard !popover.isShown, let button = status.button else { return }
         state.checkConnections()
+        state.refreshLoginStatus()
+        let screen = button.window?.screen ?? NSScreen.main
+        state.panelBodyHeightLimit = max(120, min(420, (screen?.visibleFrame.height ?? 650) - 185))
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
@@ -101,7 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.title = "Demo"
         } else {
             let stateSuffix = focus.map { $0.phase == .waiting && !$0.needsAttention ? "–" : $0.phase.indicator } ?? ""
-            button.title = logo == nil ? ([mark.shortName, stateSuffix].filter { !$0.isEmpty }.joined(separator: " ")) : stateSuffix
+            // Keep precious menu-bar space; full provider/model names are in the panel.
+            button.title = logo == nil ? ["AI", stateSuffix].filter { !$0.isEmpty }.joined(separator: " ") : stateSuffix
             if state.attentionCount > 1 { button.title += String(state.attentionCount) }
         }
         let description = focus.map { "\($0.modelName), \($0.phaseLabel), \($0.title)" } ?? "No active AI sessions"
@@ -110,7 +130,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if state.showTouchBar {
             if touchBar.setVisible(true) {
-                touchBar.update(session: focus, attention: state.attentionCount, demo: state.demo,
+                touchBar.update(session: focus, sessions: state.sessions, quotas: state.quotas,
+                                mode: state.mode, quotaWarning: state.quotaWarning, attention: state.attentionCount, demo: state.demo,
                                 expandOnActivity: state.expandTouchBar)
             } else {
                 state.setTouchBarUnavailable()
@@ -148,7 +169,10 @@ final class AppState: ObservableObject {
     @Published private(set) var sessions: [Session] = []
     @Published private(set) var pin: String?
     @Published private(set) var demo: Bool
-    @Published private(set) var showTouchBar = UserDefaults.standard.bool(forKey: "showTouchBar")
+    @Published private(set) var showTouchBar = UserDefaults.standard.object(forKey: "showTouchBar") as? Bool
+        ?? TouchBar.hardwareDetected
+    @Published private(set) var touchBarMessage: String?
+    @Published var panelBodyHeightLimit: CGFloat = 420
     @Published private(set) var expandTouchBar = UserDefaults.standard.bool(forKey: "expandTouchBar")
     @Published private(set) var message: String?
     @Published private(set) var connections: [Harness: HookConfiguration] = [:]
@@ -158,9 +182,20 @@ final class AppState: ObservableObject {
     @Published private(set) var verified: Set<Harness> = []
     @Published private(set) var verificationPending: [Harness: Date] = [:]
     @Published private(set) var lastEvents: [String: Date] = [:]
+    @Published private(set) var quotas: [String: ProviderQuota] = [:]
+    @Published private(set) var refreshingQuotas = false
+    @Published private(set) var quotaMessage: String?
+    @Published private(set) var mode = TouchBarMode(rawValue: UserDefaults.standard.string(forKey: "touchBarMode") ?? "") ?? .activity
+    @Published private(set) var quotaWarning = UserDefaults.standard.object(forKey: "quotaWarning") as? Int ?? 10
+    @Published private(set) var loginStatus = SMAppService.mainApp.status
+    private var cachedLedger = SessionLedger()
+    private var lastRevision: SessionStore.Revision?
+    private var loadedLedger = false
     var onChange: (() -> Void)?
+    var onShowTouchBar: (() -> Bool)?
     private let store = SessionStore()
     private var demoScenario = DemoScenario.sonnet
+    private var demoUpdated = Date()
 
     init(demo: Bool) {
         self.demo = demo
@@ -181,7 +216,13 @@ final class AppState: ObservableObject {
     var attentionCount: Int { sessions.filter(\.needsAttention).count }
 
     func refresh() {
-        let ledger = store.load()
+        let revision = store.revision()
+        if !loadedLedger || revision != lastRevision {
+            cachedLedger = store.load()
+            lastRevision = revision
+            loadedLedger = true
+        }
+        let ledger = cachedLedger
         if !demo {
             if lastEvents != ledger.lastEvents { lastEvents = ledger.lastEvents }
             for (harness, started) in verificationPending {
@@ -194,12 +235,106 @@ final class AppState: ObservableObject {
                 }
             }
         }
-        let next = demo ? demoScenario.sessions : ledger.visible().filter {
+        let next = demo ? demoScenario.sessions(at: demoUpdated) : ledger.visible().filter {
             connections[$0.harness]?.state != .disconnected
         }
-        guard sessions != next else { return }
-        sessions = next
+        let quotaMap: [String: ProviderQuota]
+        if demo {
+            let now = Date()
+            quotaMap = [
+                "codex": ProviderQuota(limits: [
+                    UsageLimit(windowMinutes: 300, usedPercent: 24, resetsAt: now.addingTimeInterval(7200)),
+                    UsageLimit(windowMinutes: 10080, usedPercent: 39, resetsAt: now.addingTimeInterval(259200))
+                ], observedAt: now, source: .codexRollout),
+                "claude": ProviderQuota(limits: [
+                    UsageLimit(windowMinutes: 300, usedPercent: 53, resetsAt: now.addingTimeInterval(4800)),
+                    UsageLimit(windowMinutes: 10080, usedPercent: 28, resetsAt: now.addingTimeInterval(172800))
+                ], observedAt: now, source: .statusLine)
+            ]
+        } else {
+            quotaMap = ledger.quotas.filter { key, _ in
+                Harness(rawValue: key).map { connections[$0]?.state != .disconnected } ?? false
+            }
+        }
+        // Demo values are held steady until switching into demo, not regenerated on every poll.
+        let updateQuota = demo ? quotas.isEmpty || sessions != next : quotas != quotaMap
+        guard sessions != next || updateQuota else { return }
+        if sessions != next { sessions = next }
+        if updateQuota { quotas = quotaMap }
         onChange?()
+    }
+
+    func setMode(_ value: TouchBarMode) {
+        guard mode != value else { return }
+        mode = value
+        UserDefaults.standard.set(value.rawValue, forKey: "touchBarMode")
+        onChange?()
+    }
+
+    func setQuotaWarning(_ value: Int) {
+        guard [5, 10, 20, 30].contains(value) else { return }
+        quotaWarning = value
+        UserDefaults.standard.set(value, forKey: "quotaWarning")
+        onChange?()
+    }
+
+    func refreshLoginStatus() { loginStatus = SMAppService.mainApp.status }
+
+    func toggleLogin() {
+        do {
+            if loginStatus == .enabled || loginStatus == .requiresApproval {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+            refreshLoginStatus()
+            if loginStatus == .requiresApproval {
+                message = "Allow Interactive AI Touchbar in System Settings → General → Login Items."
+            }
+        } catch {
+            refreshLoginStatus()
+            message = "Launch at login: " + error.localizedDescription
+        }
+    }
+
+    func refreshQuotas(manual: Bool = true) {
+        guard !demo, !refreshingQuotas else { return }
+        guard connections[.codex]?.state != .disconnected else {
+            if manual { quotaMessage = "Connect Codex to scan local usage. Claude updates through its status line." }
+            return
+        }
+        refreshingQuotas = true
+        let home = ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+        let store = self.store
+        DispatchQueue.global(qos: .utility).async {
+            let result = Result { () -> ProviderQuota? in
+                guard let quota = Hooks.recentCodexQuota(home: home) else { return nil }
+                try store.observeQuota(quota, for: .codex)
+                return quota
+            }
+            DispatchQueue.main.async {
+                self.refreshingQuotas = false
+                if manual && !self.demo {
+                    switch result {
+                    case .success(let quota):
+                        self.quotaMessage = (quota == nil ? "No recent Codex quota record found." : "Checked local Codex usage.")
+                            + " Claude updates through its status line."
+                    case .failure(let error):
+                        self.quotaMessage = "Could not refresh Codex usage: " + error.localizedDescription
+                    }
+                }
+                self.refresh()
+            }
+        }
+    }
+
+    func acknowledge(_ session: Session) {
+        guard !demo, session.phase == .done else { return }
+        do {
+            _ = try store.acknowledge(session)
+            refresh()
+        } catch { message = "Couldn’t acknowledge the session: " + error.localizedDescription }
     }
 
     func togglePin(_ session: Session) {
@@ -210,24 +345,43 @@ final class AppState: ObservableObject {
 
     func toggleDemo() {
         demo.toggle()
+        quotas = [:]
+        quotaMessage = nil
         demoScenario = .sonnet
+        demoUpdated = Date()
         pin = demo ? demoScenario.pinnedSession : Self.livePin()
         message = nil
         refresh()
-        if !demo { checkConnections() }
+        if demo {
+            if showTouchBar { requestTouchBar() }
+        } else { checkConnections() }
     }
 
     func advanceDemo() {
         demoScenario = demoScenario.next
+        demoUpdated = Date()
         pin = demoScenario.pinnedSession
         refresh()
     }
 
     func toggleTouchBar() {
-        message = nil
+        touchBarMessage = nil
         showTouchBar.toggle()
         UserDefaults.standard.set(showTouchBar, forKey: "showTouchBar")
         onChange?()
+    }
+
+    func requestTouchBar() {
+        if !showTouchBar {
+            showTouchBar = true
+            UserDefaults.standard.set(true, forKey: "showTouchBar")
+            onChange?()
+        }
+        guard showTouchBar, onShowTouchBar?() == true else {
+            touchBarMessage = "Touch Bar presentation API unavailable. Use the menu bar instead."
+            return
+        }
+        touchBarMessage = "Display requested. If the physical bar stays unchanged, check Keyboard → Touch Bar Settings."
     }
 
     func toggleTouchBarExpansion() {
@@ -239,7 +393,7 @@ final class AppState: ObservableObject {
     func setTouchBarUnavailable() {
         showTouchBar = false
         UserDefaults.standard.set(false, forKey: "showTouchBar")
-        message = "The Touch Bar Control Strip is unavailable on this Mac."
+        touchBarMessage = "The Touch Bar presentation API is unavailable. The menu bar still works."
     }
 
     func checkConnections() {
@@ -328,10 +482,13 @@ final class AppState: ObservableObject {
                 message = "Couldn’t open this Codex thread."
                 return false
             }
+            acknowledge(session)
             return true
         case .application(let bundleID):
             if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first,
                running.activate() {
+                // Focusing a host is only best-effort, not proof of an exact tab.
+                // Explicit checkmark button acknowledges if the user wants to.
                 return true
             }
             message = "This session’s host app is no longer running or couldn’t be activated."
@@ -345,51 +502,76 @@ struct SessionPanel: View {
     @State private var showConnections = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             header
-            if !state.demo && (showConnections || state.sessions.isEmpty) {
-                ConnectionPanel(state: state)
-                Divider()
-            }
-            if state.sessions.isEmpty {
-                Text("No active coding sessions").font(.headline)
-                Text("Launch a connected agent and send a prompt. The menu bar works even without a Touch Bar.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            } else {
-                if let focus = state.focus {
-                    row(focus, focused: true)
-                    metrics(focus)
-                }
-                let others = state.sessions.filter { $0.id != state.focus?.id }
-                if !others.isEmpty {
-                    ScrollView {
-                        VStack(spacing: 2) {
-                            ForEach(others) { row($0, focused: false) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !state.demo && (showConnections || state.sessions.isEmpty) {
+                        ConnectionPanel(state: state)
+                        Divider()
+                    }
+                    if state.sessions.isEmpty {
+                        Text("No active coding sessions").font(.headline)
+                        Text("Launch a connected agent and send a prompt.")
+                            .font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        if let focus = state.focus {
+                            row(focus, focused: true)
+                            metrics(focus)
+                        }
+                        ForEach(state.sessions.filter { $0.id != state.focus?.id }) {
+                            row($0, focused: false)
                         }
                     }
-                    .frame(height: min(CGFloat(others.count) * 67, 230))
+                    quotaPanel
+                    if let message = state.message {
+                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let message = state.touchBarMessage {
+                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 5)
             }
-            if let message = state.message {
-                Text(message).font(.footnote).foregroundStyle(.secondary)
-            }
+            // Bound the whole content area rather than just the session list.
+            // The header and controls remain on screen even with connections,
+            // long messages or many sessions, including small laptop displays.
+            .frame(height: bodyHeight)
             Divider()
+            Picker("Touch Bar view", selection: Binding(get: { state.mode }, set: state.setMode)) {
+                ForEach(TouchBarMode.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
             HStack {
                 Button(state.demo ? "Exit demo" : "Try demo", action: state.toggleDemo)
                 if !state.demo && !state.sessions.isEmpty {
-                    Button("Connections") {
+                    Button(showConnections ? "Sessions" : "Connections") {
                         showConnections.toggle()
                         if showConnections { state.checkConnections() }
                     }
                 }
                 if state.demo { Button("Next example", action: state.advanceDemo) }
                 Spacer()
-                Toggle("Touch Bar", isOn: Binding(get: { state.showTouchBar }, set: { _ in state.toggleTouchBar() }))
-                    .toggleStyle(.switch)
                 Menu {
-                    Toggle("Expand Touch Bar during activity",
+                    Toggle("Show during new activity",
                            isOn: Binding(get: { state.expandTouchBar }, set: { _ in state.toggleTouchBarExpansion() }))
                         .disabled(!state.showTouchBar)
+                    Menu("Low quota warning") {
+                        ForEach([5, 10, 20, 30], id: \.self) { amount in
+                            Button("\(state.quotaWarning == amount ? "✓ " : "")\(amount)% left") { state.setQuotaWarning(amount) }
+                        }
+                    }
+                    Toggle("Launch at login", isOn: Binding(
+                        get: { state.loginStatus == .enabled || state.loginStatus == .requiresApproval },
+                        set: { _ in state.toggleLogin() }))
+                    if state.loginStatus == .requiresApproval {
+                        Button("Open Login Items Settings") { SMAppService.openSystemSettingsLoginItems() }
+                    }
                     Divider()
                     Button("Quit Interactive AI Touchbar") { NSApplication.shared.terminate(nil) }
                 } label: {
@@ -397,10 +579,25 @@ struct SessionPanel: View {
                 }
                 .fixedSize()
             }
-            .controlSize(.small)
+            HStack {
+                Toggle("Touch Bar", isOn: Binding(get: { state.showTouchBar }, set: { _ in state.toggleTouchBar() }))
+                    .toggleStyle(.switch)
+                Spacer()
+                Button("Show Touch Bar", action: state.requestTouchBar)
+            }
+            .controlSize(.regular)
         }
         .padding(14)
-        .frame(width: 420)
+        .frame(width: 376)
+        .controlSize(.small)
+    }
+
+    private var bodyHeight: CGFloat {
+        let connections = !state.demo && (showConnections || state.sessions.isEmpty)
+        let messages = (state.message != nil ? 44 : 0) + (state.touchBarMessage != nil ? 44 : 0)
+        let rows = max(0, state.sessions.count - 1)
+        let base = state.sessions.isEmpty ? 210 : 350 + CGFloat(rows) * 62
+        return min(state.panelBodyHeightLimit - 25, base + CGFloat(messages) + (connections ? 240 : 0))
     }
 
     private var header: some View {
@@ -434,14 +631,19 @@ struct SessionPanel: View {
                 Text(session.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 Text(session.modelName + " · " + session.harness.name)
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                Label(session.phaseLabel, systemImage: icon(for: session.phase))
-                    .font(.caption2).foregroundStyle(session.phase.tint)
+                Label(session.acknowledgedAt != nil ? "Seen · Done" : session.phaseLabel, systemImage: icon(for: session.phase))
+                    .font(.caption2).foregroundStyle(session.acknowledgedAt != nil ? Color.secondary : session.phase.tint)
             }
             Spacer(minLength: 0)
             if let destination = session.destination {
                 Button { state.open(session) } label: { Image(systemName: "arrow.up.right") }
                     .help(destination.label)
                     .accessibilityLabel(destination.label)
+            }
+            if session.phase == .done && session.acknowledgedAt == nil && !state.demo {
+                Button { state.acknowledge(session) } label: { Image(systemName: "checkmark") }
+                    .help("Mark completed session as seen")
+                    .accessibilityLabel("Mark as seen")
             }
             if session.needsAttention && !state.demo {
                 Button { state.dismissAlert(session) } label: { Image(systemName: "bell.slash") }
@@ -461,35 +663,93 @@ struct SessionPanel: View {
     private func metrics(_ session: Session) -> some View {
         TimelineView(.periodic(from: .now, by: 2)) { timeline in
             let context = session.usage?.context
-            let limits = session.usage?.activeLimits(at: timeline.date) ?? []
-            Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 8) {
+            Grid(alignment: .topLeading, horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
-                    metric("Context window", value: context?.display ?? "Unavailable",
-                           detail: context?.remainingLabel.map { $0.replacingOccurrences(of: " left", with: " tokens left") })
-                    metric("Session time", value: compactDuration(session.elapsed(at: timeline.date)),
-                           detail: session.usage?.sessionTokens.map { compactTokens($0) + " session tokens" }
-                               ?? session.usage?.requestTokens.map { compactTokens($0) + " last request" })
-                }
-                GridRow {
-                    if let first = limits.first {
-                        metric(first.label, value: first.remaining, detail: first.resetDescription(at: timeline.date))
-                        if limits.count > 1 {
-                            let second = limits[1]
-                            metric(second.label, value: second.remaining, detail: second.resetDescription(at: timeline.date))
+                    VStack(alignment: .leading, spacing: 5) {
+                        metric("Context window", value: context?.display ?? "Unavailable",
+                               detail: context?.remainingLabel.map { $0.replacingOccurrences(of: " left", with: " tokens left") })
+                        if let used = context?.used, let capacity = context?.capacity, capacity > 0 {
+                            ProgressView(value: min(1, Double(used) / Double(capacity)))
+                                .tint(.cyan)
                         }
-                    } else {
-                        metric("Plan limits", value: "Unavailable")
                     }
+                    metric("Session time", value: compactDuration(session.elapsed(at: timeline.date)),
+                           detail: session.phaseLabel)
                 }
             }
         }
+    }
+
+    private var quotaPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Provider limits").font(.headline)
+                Spacer()
+                if state.refreshingQuotas { ProgressView().controlSize(.small) }
+                Button("Refresh", action: { state.refreshQuotas() }).disabled(state.demo || state.refreshingQuotas)
+            }
+            TimelineView(.periodic(from: .now, by: 5)) { timeline in
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Harness.allCases, id: \.self) { harness in
+                        quotaCard(harness, now: timeline.date)
+                    }
+                }
+            }
+            if let message = state.quotaMessage {
+                Text(message).font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func quotaCard(_ harness: Harness, now: Date) -> some View {
+        let quota = state.quotas[harness.rawValue]
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(harness.name).font(.subheadline.weight(.semibold))
+                Spacer(minLength: 0)
+                if let quota {
+                    Text(quota.freshness(at: now)).font(.caption2)
+                        .foregroundStyle(quota.stale(at: now) ? Color.orange : Color.secondary)
+                }
+            }
+            if let quota {
+                let limits = quota.sortedLimits()
+                ForEach(limits.indices, id: \.self) { index in
+                    let limit = limits[index]
+                    let expired = limit.resetsAt.map { $0 <= now } ?? false
+                    let low = !expired && !quota.stale(at: now) && limit.remainingPercent <= state.quotaWarning
+                    HStack(spacing: 6) {
+                        Text(limit.label).font(.caption)
+                        Spacer(minLength: 0)
+                        Text(expired ? "Awaiting report" : limit.remaining)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(low ? Color.orange : Color.primary)
+                        if low { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange) }
+                    }
+                    ProgressView(value: expired ? 0 : min(1, max(0, limit.usedPercent / 100)))
+                        .tint(expired || quota.stale(at: now) ? Color.gray : low ? Color.orange : Color.cyan)
+                        .accessibilityLabel(expired ? "Awaiting report" : limit.remaining)
+                    Text(expired ? "Reset passed · waiting for a new report" : limit.resetDescription(at: now) ?? "Reset unavailable")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            } else {
+                Text(harness == .claude ? "Awaiting Claude status-line usage" : "No local quota report yet")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(8)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func metric(_ title: String, value: String, detail: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.caption).foregroundStyle(.secondary)
             Text(value).font(.system(.callout, design: .monospaced).weight(.semibold))
-            if let detail { Text(detail).font(.caption2).foregroundStyle(.secondary) }
+            if let detail {
+                Text(detail).font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(8)
