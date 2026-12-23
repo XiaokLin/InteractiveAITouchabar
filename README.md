@@ -57,6 +57,8 @@ Hermes is no longer an integration. The app ignores former Hermes hook messages 
 
 ## Daily workflow
 
+- **Left-click** the menu bar icon to open the dashboard. **Right-click**, two-finger click, or Control-click it for the standard macOS menu with Show/Hide Touch Bar, presentation options, demo, launch at login and Quit.
+
 - **Activity** mode shows the focused mascot, its work category and up to two additional session buttons; tap the page button to see more. Session buttons distinguish active, attention-needed, completed and seen states. Hold any session button to inspect its model, context, shortest current plan window and elapsed time; **Back** returns to the previous mode.
 - **Usage** mode shows the latest reported Codex and Claude limits separately, even without a currently visible session. Each window keeps its own reset time. An expired window is marked as awaiting a new report instead of assuming replenishment. The menu panel provides all reported windows, progress bars, source freshness and configurable low-quota warning thresholds (visual alerts only).
 - **Minimal** mode shows the focused mascot and provider glyph with an attention cue, without statistics. The mode control cycles Activity → Usage → Minimal; the selection is persisted.
@@ -69,10 +71,11 @@ Hermes is no longer an integration. The app ignores former Hermes hook messages 
 
 1. Quit any earlier Interactive AI Touchbar instance (Settings menu → Quit or Activity Monitor → Quit), rebuild, and reopen the new bundle. The app opens its menu panel only when requested; click the status icon to access it.
 2. In System Settings → Keyboard → Touch Bar Settings, set **Touch Bar shows** to **App Controls** and enable **Show Control Strip**. If expanded, collapse the system Control Strip. Temporarily quit any competing Touch Bar customizer.
-3. Click **Test** in the panel footer. The default presentation method, **Direct (no tray)**, uses the modal API without relying on a tray identifier. Look for the native button **AI Touch Bar test — tap me** and tap it. Confirmation in the panel means the button sent an actual physical test action.
-4. If the physical display remains unchanged, choose **Gear → Touch Bar presentation → Tray (legacy API)** and click **Test** again. Repeat for **Tray (placement API)**. The selected method is saved. A request alone does not verify that a button was rendered.
-5. Once a physical test succeeds, choose **Try demo** and click **Show**. If the native test works but the demo does not, report that distinction: it isolates the custom Touch Bar layout rather than the modal bridge. **Next example** switches agent/state.
-6. If no method works, run the following read-only diagnostic and share its output. It lists hardware/OS and available API selectors, not your agent data.
+3. Click **Test** in the panel footer. The default for new installs is **Tray (placement API)**; the alternative **Direct (no tray)** uses the modal API without a tray identifier. Look for the native button **AI Touch Bar test — tap me** and tap it. Confirmation in the panel means the button sent an actual physical test action.
+4. If the display remains unchanged, right-click the icon and try the other **Touch Bar Presentation** methods, including the opt-in **Full width (hides Control Strip)** route. The native tray button is intentionally simple; the expanded AI display retains its animations. A request alone does not verify physical rendering.
+5. If none of the global methods work, right-click the icon and choose **Check Physical Touch Bar…**. Keep the resulting window focused (a Dock icon may temporarily appear). This uses only the public foreground AppKit responder API; the app temporarily disables its own global bridge. Tap **Native Touch Bar — tap me** on the hardware if it appears. If this works but global mode does not, the private background presentation path is the issue. Close the window to resume normal operation.
+6. Some Tahoe installations have Control Strip issues; after quitting the app, a one-time `killall ControlStrip` (no sudo) can restart the per-user Control Strip process. It may briefly disappear. Reopen the app and try again. Do not automatically kill system services on launch.
+7. If no method works, run the following read-only diagnostic and share its output. It lists hardware/OS and available API selectors, not your agent data.
 
 ```sh
 ./dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar touchbar-diagnostics

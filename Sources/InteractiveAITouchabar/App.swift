@@ -45,9 +45,51 @@ private final class StatusPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+// An ordinary, explicitly opened foreground window isolates Apple's public
+// responder-chain Touch Bar API from the private global modal bridge.
+private final class ForegroundTouchBarProbe: NSView, NSTouchBarDelegate {
+    private let probeID = NSTouchBarItem.Identifier("com.interactiveaitouchabar.foreground-probe")
+    private let label = NSTextField(wrappingLabelWithString:
+        "Keep this window focused and look at your physical Touch Bar. Tap the Native Touch Bar button if it appears. Close this window when finished.")
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.alignment = .center
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override var acceptsFirstResponder: Bool { true }
+
+    override func makeTouchBar() -> NSTouchBar? {
+        let bar = NSTouchBar()
+        bar.delegate = self
+        bar.defaultItemIdentifiers = [probeID]
+        return bar
+    }
+
+    func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier identifier: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
+        guard identifier == probeID else { return nil }
+        let item = NSCustomTouchBarItem(identifier: identifier)
+        item.view = NSButton(title: "Native Touch Bar — tap me", target: self, action: #selector(confirmed))
+        return item
+    }
+
+    @objc private func confirmed() {
+        label.stringValue = "Physical button confirmed. Apple's foreground Touch Bar works. Close this window to return to the global AI Touch Bar."
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var panel: StatusPanel?
+    private var foregroundProbe: NSWindow?
     private var globalClickMonitor: Any?
     private var localEventMonitor: Any?
     private let state: AppState
@@ -62,7 +104,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let button = status.button else { return }
         button.target = self
-        button.action = #selector(togglePopover)
+        button.action = #selector(statusClicked(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         button.setAccessibilityLabel("Interactive AI Touchbar")
         // Build only on the first deliberate click. No panel appears on launch.
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -85,10 +128,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         touchBar.onModeChange = { [weak self] mode in self?.state.setMode(mode) }
         state.onShowTouchBar = { [weak self] in
-            self?.touchBar.showDetails() ?? false
+            guard let self else { return false }
+            foregroundProbe?.close()
+            return touchBar.showDetails()
         }
         state.onTestTouchBar = { [weak self] in
-            self?.touchBar.showTest() ?? false
+            guard let self else { return false }
+            foregroundProbe?.close()
+            return touchBar.showTest()
         }
         touchBar.onTestConfirmed = { [weak self] route in
             self?.state.confirmTouchBarTest(route)
@@ -120,8 +167,112 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hidePanel()
     }
 
-    @objc private func togglePopover() {
-        if panel?.isVisible == true { hidePanel() } else { showPopover() }
+    @objc private func statusClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            hidePanel()
+            showStatusMenu(from: sender)
+        } else if panel?.isVisible == true {
+            hidePanel()
+        } else {
+            showPopover()
+        }
+    }
+
+    private func showStatusMenu(from button: NSStatusBarButton) {
+        state.refreshLoginStatus()
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        @discardableResult
+        func add(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.target = self
+            return item
+        }
+
+        add("Open Dashboard", #selector(openDashboard))
+        menu.addItem(.separator())
+        add("Show Touch Bar", #selector(showGlobalTouchBar))
+        add("Hide Touch Bar", #selector(hideGlobalTouchBar)).isEnabled = state.showTouchBar
+        let methods = NSMenu(title: "Touch Bar Presentation")
+        methods.autoenablesItems = false
+        for route in TouchBarRoute.allCases {
+            let item = methods.addItem(withTitle: route.title, action: #selector(selectPresentation(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = route.rawValue
+            item.state = route == state.touchBarRoute ? .on : .off
+        }
+        let presentation = NSMenuItem(title: "Touch Bar Presentation", action: nil, keyEquivalent: "")
+        presentation.submenu = methods
+        menu.addItem(presentation)
+        add("Check Physical Touch Bar…", #selector(showForegroundCheck))
+        menu.addItem(.separator())
+        add(state.demo ? "Exit Demo" : "Try Demo", #selector(toggleDemoFromMenu))
+        let login = add("Launch at Login", #selector(toggleLoginFromMenu))
+        login.state = state.loginStatus == .enabled || state.loginStatus == .requiresApproval ? .on : .off
+        menu.addItem(.separator())
+        add("Quit Interactive AI Touchbar", #selector(quitFromMenu), key: "q")
+
+        // Let AppKit place and track the native menu. Do not assign a
+        // permanent status-item menu, which would intercept the left click.
+        let edge = button.isFlipped ? button.bounds.maxY : button.bounds.minY
+        button.highlight(true)
+        defer { button.highlight(false) }
+        menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: edge), in: button)
+    }
+
+    @objc private func openDashboard() { showPopover() }
+    @objc private func showGlobalTouchBar() { state.requestTouchBar() }
+    @objc private func hideGlobalTouchBar() {
+        if state.showTouchBar { state.toggleTouchBar() }
+    }
+    @objc private func selectPresentation(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let route = TouchBarRoute(rawValue: raw) else { return }
+        state.setTouchBarRoute(route)
+        state.requestTouchBar()
+    }
+    @objc private func toggleDemoFromMenu() { state.toggleDemo() }
+    @objc private func toggleLoginFromMenu() { state.toggleLogin() }
+    @objc private func quitFromMenu() { NSApp.terminate(nil) }
+
+    @objc private func showForegroundCheck() {
+        hidePanel()
+        let window: NSWindow
+        if let foregroundProbe {
+            window = foregroundProbe
+        } else {
+            let frame = NSRect(x: 0, y: 0, width: 420, height: 140)
+            let newWindow = NSWindow(contentRect: frame, styleMask: [.titled, .closable],
+                                     backing: .buffered, defer: false)
+            newWindow.title = "Physical Touch Bar Check"
+            newWindow.isReleasedWhenClosed = false
+            newWindow.delegate = self
+            let probe = ForegroundTouchBarProbe(frame: frame)
+            newWindow.contentView = probe
+            newWindow.touchBar = probe.touchBar
+            newWindow.center()
+            foregroundProbe = newWindow
+            window = newWindow
+        }
+        // The public first-responder check must not compete with our own
+        // global modal or Control Strip item. The preference is unchanged.
+        _ = touchBar.setVisible(false)
+        // Temporarily behave like an ordinary foreground application, not
+        // an LSUIElement accessory. Restore menu-bar-only behavior on close.
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        if let view = window.contentView { window.makeFirstResponder(view) }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === foregroundProbe {
+            foregroundProbe = nil
+            NSApp.setActivationPolicy(.accessory)
+            render()
+        }
     }
 
     private func hidePanel() {
@@ -182,6 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.toolTip = state.demo ? "Demo · " + description : description
         button.setAccessibilityValue(description)
 
+        guard foregroundProbe == nil else { return }
         touchBar.route = state.touchBarRoute
         if state.showTouchBar {
             if touchBar.setVisible(true) {
@@ -227,7 +379,7 @@ final class AppState: ObservableObject {
     @Published private(set) var showTouchBar = UserDefaults.standard.object(forKey: "showTouchBar") as? Bool
         ?? TouchBar.hardwareDetected
     @Published private(set) var touchBarMessage: String?
-    @Published private(set) var touchBarRoute = TouchBarRoute(rawValue: UserDefaults.standard.string(forKey: "touchBarRoute") ?? "") ?? .direct
+    @Published private(set) var touchBarRoute = TouchBarRoute(rawValue: UserDefaults.standard.string(forKey: "touchBarRoute") ?? "") ?? .placementTray
     @Published private(set) var expandTouchBar = UserDefaults.standard.bool(forKey: "expandTouchBar")
     @Published private(set) var message: String?
     @Published private(set) var connections: [Harness: HookConfiguration] = [:]

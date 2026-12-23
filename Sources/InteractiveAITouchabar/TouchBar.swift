@@ -132,7 +132,7 @@ private enum TouchBarBridge {
                         anchor: NSTouchBarItem.Identifier?) -> Bool {
         if route != .direct && anchor == nil { return false }
         let identifier: NSString? = route == .direct ? nil : anchor.map { $0.rawValue as NSString }
-        if route != .placementTray {
+        if route == .direct || route == .legacyTray {
             for name in legacySelectors {
                 let selector = NSSelectorFromString(name)
                 guard let method = class_getClassMethod(NSTouchBar.self, selector) else { continue }
@@ -147,9 +147,11 @@ private enum TouchBarBridge {
                 let selector = NSSelectorFromString(name)
                 guard let method = class_getClassMethod(NSTouchBar.self, selector) else { continue }
                 typealias Call = @convention(c) (AnyClass, Selector, NSTouchBar, Int64, NSString?) -> Void
-                // Placement 0 is the app-controls area.
+                // Placement 0 preserves system controls; 1 is an explicit
+                // full-width option when the app-controls region is unavailable.
+                let placement: Int64 = route == .fullWidth ? 1 : 0
                 unsafeBitCast(method_getImplementation(method), to: Call.self)(
-                    NSTouchBar.self, selector, bar, 0, identifier)
+                    NSTouchBar.self, selector, bar, placement, identifier)
                 return true
             }
         }
@@ -173,9 +175,10 @@ final class TouchBar: NSObject {
     var onOpen: ((Session?) -> Void)?
     var onModeChange: ((TouchBarMode) -> Void)?
     var onTestConfirmed: ((TouchBarRoute) -> Void)?
-    var route: TouchBarRoute = .direct
+    var route: TouchBarRoute = .placementTray
     private var testRoute: TouchBarRoute?
     private var requestedBar: NSTouchBar?
+    private var requestedRoute: TouchBarRoute?
     private var pendingPresentation: DispatchWorkItem?
     static var hardwareDetected: Bool { TouchBarBridge.hardwareDetected }
     static func diagnostics() -> String { TouchBarBridge.diagnostics() }
@@ -188,7 +191,16 @@ final class TouchBar: NSObject {
     private var sleepObserver: NSObjectProtocol?
     private var screenSleeping = false
     private let mascot = TouchBarMascot()
-    private lazy var chip = TouchBarChip(mascot: mascot)
+    private var currentSession: Session?
+    private lazy var trayButton: NSButton = {
+        let button = NSButton(title: "AI", target: self, action: #selector(openFromTray))
+        // A standard AppKit button with a concrete frame eliminates the
+        // custom view and gesture recognizer from Control Strip registration.
+        button.translatesAutoresizingMaskIntoConstraints = true
+        button.frame = NSRect(x: 0, y: 0, width: 70, height: 30)
+        button.imagePosition = .imageLeft
+        return button
+    }()
     private lazy var details = TouchBarDetails(mascot: mascot)
     private var item: NSCustomTouchBarItem?
     private var visible = false
@@ -230,9 +242,7 @@ final class TouchBar: NSObject {
             guard TouchBarBridge.supported else { return false }
             if item == nil, TouchBarBridge.traySupported {
                 let newItem = NSCustomTouchBarItem(identifier: identifier)
-                chip.onTap = { [weak self] in _ = self?.showDetails() }
-                chip.onHold = { [weak self] in guard let self else { return }; onOpen?(chip.session) }
-                newItem.view = chip
+                newItem.view = trayButton
                 if TouchBarBridge.register(newItem) { item = newItem }
             }
             visible = true
@@ -240,9 +250,6 @@ final class TouchBar: NSObject {
             refreshPresence()
             let timer = Timer(timeInterval: 1.0 / 24, repeats: true) { [weak self] _ in
                 guard let self, !screenSleeping, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-                // The Touch Bar host can vend views outside an ordinary
-                // on-screen window; let AppKit skip invisible drawing itself.
-                if mascot.animates, details.window?.isVisible != true { chip.needsDisplay = true }
                 if details.showsMascot { details.needsDisplay = true }
             }
             RunLoop.main.add(timer, forMode: .common)
@@ -293,10 +300,11 @@ final class TouchBar: NSObject {
         pendingPresentation = nil
     }
 
-    private func closeRequestedBar() {
+    private func closeRequestedBar(dismiss: Bool = true) {
         if let requestedBar {
-            TouchBarBridge.close(requestedBar, dismiss: true)
+            TouchBarBridge.close(requestedBar, dismiss: dismiss)
             self.requestedBar = nil
+            requestedRoute = nil
         }
     }
 
@@ -305,11 +313,17 @@ final class TouchBar: NSObject {
         cancelPendingPresentation()
         refreshPresence()
         presentation.didRequest()
-        // Dismiss an earlier presentation so a different route starts clean.
-        closeRequestedBar()
+        // Re-presenting the same bar is safe and allows recovery after the
+        // system removes it without notification. Dismiss is for teardown;
+        // minimizing preserves the registered tray anchor during normal use.
+        if let requestedBar, requestedBar !== bar || requestedRoute != route {
+            closeRequestedBar(dismiss: false)
+        }
         let anchor = item == nil ? nil : identifier
         guard TouchBarBridge.present(bar, route: route, anchor: anchor) else { return false }
         requestedBar = bar
+        requestedRoute = route
+        refreshPresence()
         return true
     }
 
@@ -331,7 +345,8 @@ final class TouchBar: NSObject {
 
     @objc private func confirmTest() {
         guard let confirmedRoute = testRoute else { return }
-        closeRequestedBar()
+        closeRequestedBar(dismiss: false)
+        refreshPresence()
         testRoute = nil
         onTestConfirmed?(confirmedRoute)
     }
@@ -339,13 +354,19 @@ final class TouchBar: NSObject {
     func update(session: Session?, sessions: [Session], quotas: [String: ProviderQuota],
                 mode: TouchBarMode, quotaWarning: Int, attention: Int, demo: Bool, expandOnActivity: Bool) {
         let activityChanged = mascot.update(session: session)
-        chip.session = session
-        chip.attention = attention
-        chip.demo = demo
-        chip.needsDisplay = true
+        currentSession = session
+        let mark = session.map { ModelMark(session: $0) } ?? ModelMark(nil)
+        let logo = ModelLogo.menuImage(for: mark)
+        trayButton.image = logo
+        var status = session?.phase.indicator ?? "·"
+        if demo { status = "Demo" }
+        else if session?.needsAttention == true && attention > 1 {
+            status = "!" + String(min(attention, 9))
+        }
+        trayButton.title = logo == nil ? "AI " + status : status
         let label = session.map { "\($0.modelName), \($0.phaseLabel)" } ?? "No active AI sessions"
         let accessibilityLabel = demo ? "Demo, " + label : label
-        chip.setAccessibilityLabel(accessibilityLabel)
+        trayButton.setAccessibilityLabel(accessibilityLabel)
         details.update(focus: session, sessions: sessions, quotas: quotas, mode: mode, quotaWarning: quotaWarning, demo: demo)
         updateModeButton()
         details.needsDisplay = true
@@ -368,8 +389,7 @@ final class TouchBar: NSObject {
     }
 
     func tick() {
-        if mascot.update(session: chip.session) {
-            chip.needsDisplay = true
+        if mascot.update(session: currentSession) {
             details.needsDisplay = true
         }
         if visible, !screenSleeping { details.needsDisplay = true }
@@ -387,8 +407,10 @@ final class TouchBar: NSObject {
         }
     }
 
+    @objc private func openFromTray() { _ = showDetails() }
+
     @objc private func openSession() {
-        onOpen?(details.inspectedSession ?? chip.session)
+        onOpen?(details.inspectedSession ?? currentSession)
     }
 }
 
@@ -399,8 +421,6 @@ private final class TouchBarMascot {
     private var phaseSince: Date?
     private var activity: AgentActivity?
     private var animationStart = CACurrentMediaTime()
-
-    var animates: Bool { character != nil }
 
     @discardableResult
     func update(session: Session?) -> Bool {
@@ -442,77 +462,6 @@ private final class TouchBarMascot {
         Renderer.draw(graphics, bounds: NSRect(origin: .zero, size: bounds.size), scene: scene, compact: compact)
         graphics.restoreGState()
         return true
-    }
-}
-
-private final class TouchBarChip: NSView, NSGestureRecognizerDelegate {
-    var session: Session?
-    var attention = 0
-    var demo = false
-    var onTap: (() -> Void)?
-    var onHold: (() -> Void)?
-    private let mascot: TouchBarMascot
-
-    init(mascot: TouchBarMascot) {
-        self.mascot = mascot
-        super.init(frame: NSRect(x: 0, y: 0, width: 64, height: 30))
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        widthAnchor.constraint(equalToConstant: 64).isActive = true
-
-        let tap = NSClickGestureRecognizer(target: self, action: #selector(tapped))
-        tap.allowedTouchTypes = .direct
-        tap.delegate = self
-        addGestureRecognizer(tap)
-
-        let hold = NSPressGestureRecognizer(target: self, action: #selector(held(_:)))
-        hold.allowedTouchTypes = .direct
-        hold.minimumPressDuration = 0.45
-        addGestureRecognizer(hold)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override var intrinsicContentSize: NSSize { NSSize(width: 64, height: 30) }
-
-    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
-                           shouldRequireFailureOf otherGestureRecognizer: NSGestureRecognizer) -> Bool {
-        otherGestureRecognizer is NSPressGestureRecognizer
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.white.withAlphaComponent(0.15).setFill()
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 5, yRadius: 5).fill()
-        let mark = session.map { ModelMark(session: $0) } ?? ModelMark(nil)
-        let drewMascot = mascot.draw(in: NSRect(x: 2, y: 1, width: 43, height: 28), compact: true)
-        if drewMascot {
-            if let logo = ModelLogo.image(for: mark) {
-                logo.draw(in: NSRect(x: 46, y: 12, width: 13, height: 13))
-            }
-            let tag = demo ? "Demo" : session?.needsAttention == true ? "!" + (attention > 1 ? String(min(attention, 9)) : "") : ""
-            drawText(tag, at: NSRect(x: 44, y: 1, width: 18, height: 10), size: 7,
-                     color: session?.needsAttention == true ? .systemOrange : .white, bold: true)
-        } else {
-            if let logo = ModelLogo.image(for: mark) {
-                logo.draw(in: NSRect(x: 10, y: 5, width: 20, height: 20))
-            } else {
-                drawText(mark.shortName, at: NSRect(x: 5, y: 7, width: 27, height: 16), size: 12, bold: true)
-            }
-            let status = demo ? "Demo" : session?.phase.indicator ?? "·"
-            drawText(status, at: NSRect(x: 34, y: 7, width: 29, height: 16), size: demo ? 9 : 12,
-                     color: session?.needsAttention == true ? .systemOrange : .white, bold: true)
-        }
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        onTap?()
-        return true
-    }
-
-    @objc private func tapped() { onTap?() }
-
-    @objc private func held(_ gesture: NSPressGestureRecognizer) {
-        if gesture.state == .began { onHold?() }
     }
 }
 

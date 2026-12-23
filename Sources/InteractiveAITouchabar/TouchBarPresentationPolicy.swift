@@ -16,13 +16,14 @@ enum StatusPanelPlacement {
 }
 
 enum TouchBarRoute: String, CaseIterable {
-    case direct, legacyTray, placementTray
+    case direct, legacyTray, placementTray, fullWidth
 
     var title: String {
         switch self {
         case .direct: "Direct (no tray)"
         case .legacyTray: "Tray (legacy API)"
         case .placementTray: "Tray (placement API)"
+        case .fullWidth: "Full width (hides Control Strip)"
         }
     }
 }
