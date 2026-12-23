@@ -71,19 +71,6 @@ enum AgentActivity: String, Codable, Equatable {
     }
 }
 
-enum TouchBarMode: String, CaseIterable, Codable, Hashable {
-    case activity, usage, minimal
-
-    var title: String { self == .minimal ? "Minimal" : "Activity + Usage" }
-    static var displayModes: [Self] { [.activity, .minimal] }
-    var next: Self {
-        switch self {
-        case .activity, .usage: .minimal
-        case .minimal: .activity
-        }
-    }
-}
-
 enum Change: Equatable {
     case phase(Phase)
     case updateModel

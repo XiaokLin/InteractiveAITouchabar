@@ -13,19 +13,19 @@ cd InteractiveAITouchabar
 open dist/InteractiveAITouchabar.app --args --demo
 ```
 
-On a detected Touch Bar Mac, the bar is enabled by default for new installs; existing preferences are retained. Click **Show** in the menu bar panel to explicitly request the expanded bar, even without a running agent. The **Touch Bar** toggle disables the integration and restores the normal system bar. The demo cycles through editing, terminal work, a Codex approval overriding the Claude pin, thinking, reading, completed and failed states; extra sample sessions exercise focus selection. The characters blink or walk when idle, hammer while editing, type during commands, read during searches, shrug for attention and celebrate completion. Reduced Motion is respected. These are sample sessions, not real usage.
+On a detected Touch Bar Mac, the bar is enabled by default for new installs; existing enable/disable preferences are retained. v0.7.0 selects Full width once on upgrade; any presentation choice you make afterward is saved. Click **Show** in the menu bar panel to explicitly request the expanded bar, even without a running agent. The **Touch Bar** toggle disables the integration and restores the normal system bar. The demo cycles through editing, terminal work, a Codex approval overriding the Claude pin, thinking, reading, completed and failed states; extra sample sessions exercise focus selection. The mascots react to agent activity and celebrate completion; Longniang also walks along her new lane while idle. Reduced Motion is respected. These are sample sessions, not real usage.
 
 Choose **Exit demo** to use live sessions. Keep the app bundle at a stable path, quit the previous version before rebuilding, and reopen it afterward. If the checkout is in a synced folder that adds unwanted bundle metadata, set `IAT_BUILD_DIR` to a local directory.
 
-## GPT-chan mascot (optional)
+## Codex mascots
 
-Install [GPT-pet](https://github.com/weit0529/gpt-pet) once, then relaunch Interactive AI Touchbar:
+The new default is [ChatGPT Longniang](https://github.com/caritivememory-ops/chatgpt-longniang-pet). Install it locally once, then relaunch the app:
 
 ```sh
-./scripts/install-gpt-pet.sh
+./scripts/install-longniang-pet.sh
 ```
 
-The installer downloads only the pinned upstream manifest, WebP sprite sheet and MIT license into this app's own Application Support folder, verifies all three Git blob hashes and never overwrites an existing pack. An already installed v2 GPT-pet in `~/.codex/pets/gpt-pet` (or `$CODEX_HOME/pets/gpt-pet`) is also recognized. The original Codex mascot remains the fallback; right-click the menu icon to toggle **Use GPT-chan**. Claude's mascot is unchanged. Credit: GPT-pet contributors, ZipZipPipe and 这个刀子真甜. Artwork is not redistributed in this repository.
+The installer downloads the pinned extended v2 sprite sheet, verifies its Git blob hash, and creates a local manifest. It doesn't run upstream code or overwrite existing files. The earlier [GPT-pet](https://github.com/weit0529/gpt-pet) remains available via `./scripts/install-gpt-pet.sh`. Switch among Longniang, GPT-chan and the original procedural mascot using **right-click menu → Codex mascot**. Existing locally installed packs under `~/.codex/pets/` (or `$CODEX_HOME/pets/`) are accepted. If the selected pack is unavailable or invalid, the app falls back to a valid original pet or procedural mascot. The Longniang pack has separate idle, walking, waving, waiting, working (phone), review and error poses; the app adapts the timing and crop to the physical bar. Reduced Motion disables walking and uses static poses. Claude's mascot is unchanged. Sprite artwork is not redistributed with this project.
 
 ## Stable installation (optional)
 
@@ -69,9 +69,9 @@ Hermes is no longer an integration. The app ignores former Hermes hook messages 
 
 - **Left-click** the menu bar icon to open the dashboard. **Right-click**, two-finger click, or Control-click it for the standard macOS menu with Show/Hide Touch Bar, presentation options, demo, launch at login and Quit.
 
-- **Activity + Usage** shows only the focused agent, with its mascot, actual model, phase, elapsed time, context remaining and up to two reported quota windows. Green is healthy, amber is at or below 30%, red is at or below your low-quota threshold; stale or expired data is gray and never assumed replenished. **Minimal** hides the statistics.
-- **Logo / statistics:** tap for the focused session's detail view, hold for the menu bar dashboard. Back restores the previous display.
-- **Mascot:** tap to return to the session, hold for details, double-tap GPT-chan to wave. The pet follows thinking, working, waiting, completion and error states.
+- The single **Activity + Usage** bar shows the focused agent: logo, moving mascot, actual model and phase, context remaining, two quota windows and elapsed session time. Green is healthy, amber is at or below 30%, red is at or below your low-quota threshold; stale or expired data is gray and never assumed replenished. There are no Open, Minimal or mode buttons.
+- **Logo:** tap for the dashboard. **Context, limits, session time:** tap the corresponding native button to open an anchored detail panel. **Mascot:** tap to react and return to the session. Every region is an independent native AppKit button; no invisible gesture overlays or mandatory hold/double-tap gestures.
+- Full-width mode requests the available modal Touch Bar space and uses wider, compressible button widths; the other presentation routes use narrower widths. The app attempts to suppress the system-generated close box using a runtime-checked private API, but macOS may still display it. Use **Hide Touch Bar** in the right-click menu to restore system controls.
 - **Model:** tap the model text to open the model selection panel. For terminal sessions copy `/model` and open the host; paste into the correct ready agent session to use its actual picker. Claude also offers alias shortcuts. For a desktop session open its native model picker. The app does not inject keystrokes, rewrite defaults, or claim a model change before receiving an actual event. Exact terminal-tab navigation is not guaranteed.
 - Other sessions are still available in the menu bar dashboard. The focused session's provider limits appear there; the other provider's last report is retained locally.
 - The focused session follows the oldest pending request, then a pin, then the most recently working session, then the most recent unacknowledged session. Seen completed sessions move behind active/pending sessions; explicit pins still work.
@@ -82,8 +82,8 @@ Hermes is no longer an integration. The app ignores former Hermes hook messages 
 
 1. Quit any earlier Interactive AI Touchbar instance (Settings menu → Quit or Activity Monitor → Quit), rebuild, and reopen the new bundle. The app opens its menu panel only when requested; click the status icon to access it.
 2. In System Settings → Keyboard → Touch Bar Settings, set **Touch Bar shows** to **App Controls** and enable **Show Control Strip**. If expanded, collapse the system Control Strip. Temporarily quit any competing Touch Bar customizer.
-3. Click **Test** in the panel footer. The default for new installs is **Tray (placement API)**; the alternative **Direct (no tray)** uses the modal API without a tray identifier. Look for the native button **AI Touch Bar test — tap me** and tap it. Confirmation in the panel means the button sent an actual physical test action.
-4. If the display remains unchanged, right-click the icon and try the other **Touch Bar Presentation** methods, including the opt-in **Full width (hides Control Strip)** route. The native tray button is intentionally simple; the expanded AI display retains its animations. A request alone does not verify physical rendering.
+3. Click **Test** in the panel footer. The default is **Full width (hides Control Strip)**; if that does not appear, try **Tray (placement API)** or **Direct (no tray)**, which uses the modal API without a tray identifier. Look for the native button **AI Touch Bar test — tap me** and tap it. Confirmation in the panel means the button sent an actual physical test action.
+4. If the display remains unchanged, right-click the icon and try the other **Touch Bar Presentation** methods, including the previous presentation route (marked in the menu if saved). The native tray button is intentionally simple; the expanded AI display retains its animations. A request alone does not verify physical rendering.
 5. If none of the global methods work, right-click the icon and choose **Check Physical Touch Bar…**. Keep the resulting window focused (a Dock icon may temporarily appear). This uses only the public foreground AppKit responder API; the app temporarily disables its own global bridge. Tap **Native Touch Bar — tap me** on the hardware if it appears. If this works but global mode does not, the private background presentation path is the issue. Close the window to resume normal operation.
 6. Some Tahoe installations have Control Strip issues; after quitting the app, a one-time `killall ControlStrip` (no sudo) can restart the per-user Control Strip process. It may briefly disappear. Reopen the app and try again. Do not automatically kill system services on launch.
 7. If no method works, run the following read-only diagnostic and share its output. It lists hardware/OS and available API selectors, not your agent data.
@@ -92,7 +92,7 @@ Hermes is no longer an integration. The app ignores former Hermes hook messages 
 ./dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar touchbar-diagnostics
 ```
 
-Availability of private API symbols is not proof that the bar physically appeared. The app periodically reasserts tray presence and after screen wake, but does not force a modal open on every refresh. Use the menu to retry a different method; disable the toggle to restore system controls. The direct method does not require the tray registration to succeed. The system close control is not suppressed.
+Availability of private API symbols is not proof that the bar physically appeared. Native tile presses emit a non-sensitive Console log entry containing only the tile name, to distinguish a responder failure from a panel-opening issue. The app periodically reasserts tray presence and after screen wake, but does not force a modal open on every refresh. Use the menu to retry a different method; disable the toggle to restore system controls. The direct method does not require the tray registration to succeed. The system close control is not suppressed.
 
 ## Metrics and supported apps
 
@@ -109,6 +109,6 @@ Terminal sessions, local Codex desktop threads and local sessions in the Claude 
 - Only local session metadata is stored (project folder basename, model, phase, coarse activity category, timestamps, session ID, host app, usage counters, provider quota observations and the latest event/prompt timestamps). No prompt text or API credentials are stored or transmitted. Claude's fallback inspects a bounded local transcript tail for the model ID; Codex reads a bounded local rollout tail for usage records.
 - The app writes to `~/Library/Application Support/InteractiveAITouchabar`; the setup helper edits the two agent user hook configuration files only after confirmation.
 
-Run `./scripts/test.sh` on macOS for hook installer and Swift session tests. Use `dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar status` to inspect local session metadata. Test startup, demo while no agent is running, switch both modes, tap/hold the logo, mascot, model and usage, double-tap GPT-chan, toggle off/on, menu retry, sleep/wake, approval handoff and Reduced Motion on a physical Touch Bar Mac before relying on the bridge.
+Run `./scripts/test.sh` on macOS for hook installer and Swift session tests. Use `dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar status` to inspect local session metadata. Test startup, demo while no agent is running, tap the logo, mascot, model, context, both limits and session time, toggle off/on, menu retry, sleep/wake, approval handoff and Reduced Motion on a physical Touch Bar Mac before relying on the bridge.
 
 The Touch Bar bridge and animated characters adapt the MIT-licensed [touchbar-claude](https://github.com/nokzon/touchbar-claude) by Janelle Tan. See [NOTICE](NOTICE) for attribution.

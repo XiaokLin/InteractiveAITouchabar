@@ -96,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let touchBar = TouchBar()
     private var timer: Timer?
     private var quotaTimer: Timer?
+    private var lastTouchBarPanelRequest = Date.distantPast
 
     init(demo: Bool) {
         state = AppState(demo: demo)
@@ -109,7 +110,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         button.setAccessibilityLabel("Interactive AI Touchbar")
         // Build only on the first deliberate click. No panel appears on launch.
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.hidePanel()
+            guard let self, Date().timeIntervalSince(lastTouchBarPanelRequest) > 0.35 else { return }
+            hidePanel()
         }
         localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53, self?.panel?.isKeyWindow == true {
@@ -124,17 +126,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             if let selected, let session = state.sessions.first(where: { $0.id == selected.id }),
                !state.demo, state.open(session) { return }
-            showPopover()
+            showTouchBarPanel()
         }
-        touchBar.onModeChange = { [weak self] mode in self?.state.setMode(mode) }
-        touchBar.onDashboard = { [weak self] in
-            self?.state.modelSelectionID = nil
-            self?.showPopover()
-        }
-        touchBar.onModel = { [weak self] session in
-            guard let self else { return }
-            state.modelSelectionID = session.id
-            showPopover()
+        touchBar.onDashboard = { [weak self] in self?.showTouchBarPanel() }
+        touchBar.onModel = { [weak self] session in self?.showTouchBarPanel(model: session.id) }
+        touchBar.onDetail = { [weak self] session, detail in
+            self?.showTouchBarPanel(detail: TouchBarDetailSelection(sessionID: session.id, kind: detail))
         }
         state.onShowTouchBar = { [weak self] in
             guard let self else { return false }
@@ -207,7 +204,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let methods = NSMenu(title: "Touch Bar Presentation")
         methods.autoenablesItems = false
         for route in TouchBarRoute.allCases {
-            let item = methods.addItem(withTitle: route.title, action: #selector(selectPresentation(_:)), keyEquivalent: "")
+            let previous = UserDefaults.standard.string(forKey: "touchBarPreviousRoute") == route.rawValue
+            let title = route.title + (previous && state.touchBarRoute != route ? " (previous)" : "")
+            let item = methods.addItem(withTitle: title, action: #selector(selectPresentation(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = route.rawValue
             item.state = route == state.touchBarRoute ? .on : .off
@@ -216,9 +215,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         presentation.submenu = methods
         menu.addItem(presentation)
         add("Check Physical Touch Bar…", #selector(showForegroundCheck))
-        let pet = add(GPTPetSprite.shared == nil ? "GPT-chan (not installed)" : "Use GPT-chan", #selector(toggleGPTPet))
-        pet.state = GPTPetSprite.enabled && GPTPetSprite.shared != nil ? .on : .off
-        pet.isEnabled = GPTPetSprite.shared != nil
+        let mascots = NSMenu(title: "Codex mascot")
+        mascots.autoenablesItems = false
+        let effective = GPTPetSprite.effectiveChoice
+        for choice in CodexMascotChoice.allCases {
+            let available = GPTPetSprite.isAvailable(choice)
+            let item = mascots.addItem(withTitle: choice.title + (available ? "" : " (not installed)"),
+                                       action: #selector(selectCodexMascot(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice.rawValue
+            item.state = effective == choice ? .on : .off
+            item.isEnabled = available
+        }
+        let mascotMenu = NSMenuItem(title: "Codex mascot", action: nil, keyEquivalent: "")
+        mascotMenu.submenu = mascots
+        menu.addItem(mascotMenu)
         menu.addItem(.separator())
         add(state.demo ? "Exit Demo" : "Try Demo", #selector(toggleDemoFromMenu))
         let login = add("Launch at Login", #selector(toggleLoginFromMenu))
@@ -234,7 +245,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: edge), in: button)
     }
 
-    @objc private func openDashboard() { showPopover() }
+    @objc private func openDashboard() {
+        state.modelSelectionID = nil
+        state.detailSelection = nil
+        showPopover()
+    }
     @objc private func showGlobalTouchBar() { state.requestTouchBar() }
     @objc private func hideGlobalTouchBar() {
         if state.showTouchBar { state.toggleTouchBar() }
@@ -245,9 +260,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.setTouchBarRoute(route)
         state.requestTouchBar()
     }
-    @objc private func toggleGPTPet() {
-        GPTPetSprite.enabled.toggle()
-        touchBar.tick()
+    @objc private func selectCodexMascot(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let choice = CodexMascotChoice(rawValue: raw), GPTPetSprite.isAvailable(choice) else { return }
+        GPTPetSprite.selected = choice
+        touchBar.refreshMascot()
     }
     @objc private func toggleDemoFromMenu() { state.toggleDemo() }
     @objc private func toggleLoginFromMenu() { state.toggleLogin() }
@@ -294,6 +311,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func hidePanel() {
         panel?.orderOut(nil)
         state.modelSelectionID = nil
+        state.detailSelection = nil
+    }
+
+    private func showTouchBarPanel(model: String? = nil, detail: TouchBarDetailSelection? = nil) {
+        // Some system-modal Touch Bar actions are delivered alongside an
+        // outside-click event. Open the anchored panel on the next main-loop
+        // turn and avoid immediately dismissing it on that same event.
+        lastTouchBarPanelRequest = Date()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            lastTouchBarPanelRequest = Date()
+            state.detailSelection = detail
+            state.modelSelectionID = model
+            showPopover()
+        }
     }
 
     private func showPopover() {
@@ -354,8 +386,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         touchBar.route = state.touchBarRoute
         if state.showTouchBar {
             if touchBar.setVisible(true) {
-                touchBar.update(session: focus, sessions: state.sessions, quotas: state.quotas,
-                                mode: state.mode, quotaWarning: state.quotaWarning, attention: state.attentionCount, demo: state.demo,
+                touchBar.update(session: focus, quotas: state.quotas,
+                                quotaWarning: state.quotaWarning, attention: state.attentionCount, demo: state.demo,
                                 expandOnActivity: state.expandTouchBar)
             } else {
                 state.setTouchBarUnavailable()
@@ -389,6 +421,11 @@ extension Phase {
     }
 }
 
+struct TouchBarDetailSelection {
+    let sessionID: String
+    let kind: TouchBarDetail
+}
+
 final class AppState: ObservableObject {
     @Published private(set) var sessions: [Session] = []
     @Published private(set) var pin: String?
@@ -396,7 +433,7 @@ final class AppState: ObservableObject {
     @Published private(set) var showTouchBar = UserDefaults.standard.object(forKey: "showTouchBar") as? Bool
         ?? TouchBar.hardwareDetected
     @Published private(set) var touchBarMessage: String?
-    @Published private(set) var touchBarRoute = TouchBarRoute(rawValue: UserDefaults.standard.string(forKey: "touchBarRoute") ?? "") ?? .placementTray
+    @Published private(set) var touchBarRoute = AppState.initialTouchBarRoute()
     @Published private(set) var expandTouchBar = UserDefaults.standard.bool(forKey: "expandTouchBar")
     @Published private(set) var message: String?
     @Published private(set) var connections: [Harness: HookConfiguration] = [:]
@@ -409,8 +446,8 @@ final class AppState: ObservableObject {
     @Published private(set) var quotas: [String: ProviderQuota] = [:]
     @Published private(set) var refreshingQuotas = false
     @Published private(set) var quotaMessage: String?
-    @Published private(set) var mode: TouchBarMode = UserDefaults.standard.string(forKey: "touchBarMode") == TouchBarMode.minimal.rawValue ? .minimal : .activity
     @Published var modelSelectionID: String?
+    @Published var detailSelection: TouchBarDetailSelection?
     @Published private(set) var quotaWarning = UserDefaults.standard.object(forKey: "quotaWarning") as? Int ?? 10
     @Published private(set) var loginStatus = SMAppService.mainApp.status
     private var cachedLedger = SessionLedger()
@@ -427,6 +464,20 @@ final class AppState: ObservableObject {
         self.demo = demo
         pin = demo ? demoScenario.pinnedSession : Self.livePin()
         verified = Set(Harness.allCases.filter { UserDefaults.standard.bool(forKey: "verified-\($0.rawValue)") })
+    }
+
+    private static func initialTouchBarRoute() -> TouchBarRoute {
+        let defaults = UserDefaults.standard
+        let saved = defaults.string(forKey: "touchBarRoute")
+        // Upgrade once to the requested full-width design. A user who
+        // chooses another route afterward retains that choice on relaunch.
+        if !defaults.bool(forKey: "touchBarV7PresentationMigrated") {
+            if let saved { defaults.set(saved, forKey: "touchBarPreviousRoute") }
+            defaults.set(true, forKey: "touchBarV7PresentationMigrated")
+            defaults.set(TouchBarRoute.fullWidth.rawValue, forKey: "touchBarRoute")
+            return .fullWidth
+        }
+        return TouchBarRoute(rawValue: saved ?? "") ?? .fullWidth
     }
 
     private static func livePin() -> String? {
@@ -487,13 +538,6 @@ final class AppState: ObservableObject {
         guard sessions != next || updateQuota else { return }
         if sessions != next { sessions = next }
         if updateQuota { quotas = quotaMap }
-        onChange?()
-    }
-
-    func setMode(_ value: TouchBarMode) {
-        guard mode != value else { return }
-        mode = value
-        UserDefaults.standard.set(value.rawValue, forKey: "touchBarMode")
         onChange?()
     }
 
@@ -755,10 +799,23 @@ struct SessionPanel: View {
 
     var body: some View {
         GeometryReader { geometry in
+            Group {
+                if let id = state.modelSelectionID {
+                    modelSelection(id)
+                } else if let detail = state.detailSelection {
+                    detailPanel(detail)
+                } else {
+                    dashboard(width: geometry.size.width)
+                }
+            }
+            .padding(14)
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+            .controlSize(.small)
+        }
+    }
+
+    private func dashboard(width: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let id = state.modelSelectionID {
-                modelSelection(id)
-            } else {
             header
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -786,18 +843,13 @@ struct SessionPanel: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .frame(width: max(1, geometry.size.width - 36), alignment: .leading)
+                .frame(width: max(1, width - 36), alignment: .leading)
                 .padding(.trailing, 8)
             }
             .frame(maxHeight: .infinity)
             .clipped()
             Divider()
-            Picker("Touch Bar view", selection: Binding(get: { state.mode }, set: state.setMode)) {
-                ForEach(TouchBarMode.displayModes, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            HStack {
+             HStack {
                 Button(state.demo ? "Exit demo" : "Try demo", action: state.toggleDemo)
                 if !state.demo && !state.sessions.isEmpty {
                     Button(showConnections ? "Sessions" : "Connections") {
@@ -812,6 +864,7 @@ struct SessionPanel: View {
                         ForEach(TouchBarRoute.allCases, id: \.self) { route in
                             Button((state.touchBarRoute == route ? "✓ " : "") + route.title) {
                                 state.setTouchBarRoute(route)
+                                state.requestTouchBar()
                             }
                         }
                     }
@@ -850,11 +903,52 @@ struct SessionPanel: View {
                 Text(message).font(.caption2).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            }
         }
-        .padding(14)
-        .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
-        .controlSize(.small)
+    }
+
+    private func detailPanel(_ selection: TouchBarDetailSelection) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Button("‹ Back") { state.detailSelection = nil }
+                Spacer()
+                Text(selection.kind.rawValue).font(.headline)
+            }
+            if let session = state.sessions.first(where: { $0.id == selection.sessionID }) {
+                Text(session.title).font(.headline)
+                Text(session.modelName).foregroundStyle(.secondary)
+                ScrollView {
+                    TimelineView(.periodic(from: .now, by: 2)) { timeline in
+                        VStack(alignment: .leading, spacing: 12) {
+                            switch selection.kind {
+                            case .context:
+                                let context = session.usage?.context
+                                metric("Context window", value: context?.display ?? "Unavailable", detail: context?.remainingLabel)
+                                if let remaining = context?.remaining, let capacity = context?.capacity, capacity > 0 {
+                                    ProgressView(value: min(1, max(0, Double(remaining) / Double(capacity))))
+                                        .tint(.cyan)
+                                }
+                                if let tokens = session.usage?.sessionTokens {
+                                    metric("Reported session tokens", value: compactTokens(tokens))
+                                }
+                            case .limits:
+                                quotaCard(session.harness, now: timeline.date)
+                                Button("Refresh", action: { state.refreshQuotas() })
+                                    .disabled(state.demo || state.refreshingQuotas)
+                            case .time:
+                                metric("Session time", value: compactDuration(session.elapsed(at: timeline.date)), detail: session.phaseLabel)
+                                if let started = session.startedAt {
+                                    metric("Started", value: started.formatted(date: .abbreviated, time: .shortened))
+                                }
+                                metric("Last report", value: session.updated.formatted(date: .abbreviated, time: .shortened))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } else {
+                Text("The selected session is no longer available.").foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
         }
     }
 
@@ -948,8 +1042,15 @@ struct SessionPanel: View {
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(session.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                Text(session.modelName + " · " + session.harness.name)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Button {
+                    state.detailSelection = nil
+                    state.modelSelectionID = session.id
+                } label: {
+                    Text(session.modelName + " · " + session.harness.name + " ›")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Change model, " + session.modelName)
                 Label(session.acknowledgedAt != nil ? "Seen · Done" : session.phaseLabel, systemImage: icon(for: session.phase))
                     .font(.caption2).foregroundStyle(session.acknowledgedAt != nil ? Color.secondary : session.phase.tint)
             }

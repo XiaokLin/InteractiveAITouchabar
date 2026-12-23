@@ -26,10 +26,9 @@ struct SessionTests {
         try tests.testIndependentQuotaCacheOrderingAndPersistence()
         try tests.testCodexQuotaReadsTimestampNotFileModification()
         try tests.testSeenSessionsDeprioritizedAndResetOnNewTurn()
-        tests.testDisplayModeCycle()
         tests.testStatusPanelStaysUnderMenuBar()
         tests.testStatusPanelFitsSecondaryAndSmallDisplays()
-        print("24 session, presentation and panel placement tests passed.")
+        print("23 session, presentation and panel placement tests passed.")
     }
 
     private func testStatusPanelStaysUnderMenuBar() {
@@ -150,12 +149,6 @@ struct SessionTests {
         ledger.apply(SessionEvent(harness: .codex, sessionID: "done", change: .phase(.working), time: time.addingTimeInterval(3)))
         precondition(ledger.sessions["codex:done"]?.acknowledgedAt == nil)
         precondition(SessionLedger.focus(ledger.visible(at: time.addingTimeInterval(3)), pin: nil)?.id == "codex:done")
-    }
-
-    private func testDisplayModeCycle() {
-        precondition(TouchBarMode.activity.next == .minimal)
-        precondition(TouchBarMode.usage.next == .minimal)
-        precondition(TouchBarMode.minimal.next == .activity)
     }
 
     private func require<T>(_ value: T?, line: UInt = #line) throws -> T {

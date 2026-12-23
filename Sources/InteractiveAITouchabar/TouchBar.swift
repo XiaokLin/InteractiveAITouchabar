@@ -39,6 +39,19 @@ private enum TouchBarBridge {
         return unsafeBitCast(symbol, to: (@convention(c) (CFString, Bool) -> Void).self)
     }()
 
+    private static let closeBox: (@convention(c) (Bool) -> Void)? = {
+        guard let framework, let symbol = dlsym(framework, "DFRSystemModalShowsCloseBoxWhenFrontMost")
+        else { return nil }
+        return unsafeBitCast(symbol, to: (@convention(c) (Bool) -> Void).self)
+    }()
+
+    @discardableResult
+    static func setCloseBoxVisible(_ show: Bool) -> Bool {
+        guard let closeBox else { return false }
+        closeBox(show)
+        return true
+    }
+
     private static let placementSelectors = [
         "presentSystemModalTouchBar:placement:systemTrayItemIdentifier:",
         "presentSystemModalFunctionBar:placement:systemTrayItemIdentifier:"
@@ -98,6 +111,7 @@ private enum TouchBarBridge {
         lines.append("Touch Bar hardware match: \(hardware)")
         lines.append("DFR presence symbol: \(dfrStatus)")
         lines.append("Tray registration: \(trayStatus)")
+        lines.append("System close-box control: " + (closeBox != nil ? "available" : "not available"))
         lines.append("Modal selectors: \(modalStatus)")
         lines.append("Note: API availability cannot confirm what is physically shown.")
         return lines.joined(separator: "\n")
@@ -173,12 +187,13 @@ private enum TouchBarBridge {
 
 final class TouchBar: NSObject {
     var onOpen: ((Session?) -> Void)?
-    var onModeChange: ((TouchBarMode) -> Void)?
+    var onDetail: ((Session, TouchBarDetail) -> Void)?
     var onDashboard: (() -> Void)?
     var onModel: ((Session) -> Void)?
     var onTestConfirmed: ((TouchBarRoute) -> Void)?
-    var route: TouchBarRoute = .placementTray
+    var route: TouchBarRoute = .fullWidth
     private var testRoute: TouchBarRoute?
+    private var closeBoxSuppressed = false
     private var requestedBar: NSTouchBar?
     private var requestedRoute: TouchBarRoute?
     private var pendingPresentation: DispatchWorkItem?
@@ -186,10 +201,6 @@ final class TouchBar: NSObject {
     static func diagnostics() -> String { TouchBarBridge.diagnostics() }
 
     private let identifier = NSTouchBarItem.Identifier("com.interactiveaitouchabar.control-strip")
-    private let detailsID = NSTouchBarItem.Identifier("com.interactiveaitouchabar.details")
-    private let openID = NSTouchBarItem.Identifier("com.interactiveaitouchabar.open")
-    private let modeID = NSTouchBarItem.Identifier("com.interactiveaitouchabar.mode")
-    private lazy var modeButton = NSButton(title: "Mode", target: self, action: #selector(cycleMode))
     private var sleepObserver: NSObjectProtocol?
     private var screenSleeping = false
     private let mascot = TouchBarMascot()
@@ -203,7 +214,11 @@ final class TouchBar: NSObject {
         button.imagePosition = .imageLeft
         return button
     }()
-    private lazy var details = TouchBarDetails(mascot: mascot)
+    private lazy var controls: TouchBarControls = {
+        let controls = TouchBarControls(mascot: mascot)
+        controls.onAction = { [weak self] tile in self?.handle(tile) }
+        return controls
+    }()
     private var item: NSCustomTouchBarItem?
     private var visible = false
     private var presentation = TouchBarPresentationPolicy()
@@ -222,23 +237,7 @@ final class TouchBar: NSObject {
         bar.defaultItemIdentifiers = [testID]
         return bar
     }()
-    private lazy var expanded: NSTouchBar = {
-        let bar = NSTouchBar()
-        let detailsItem = NSCustomTouchBarItem(identifier: detailsID)
-        detailsItem.view = details
-        let openItem = NSCustomTouchBarItem(identifier: openID)
-        openItem.view = NSButton(title: "Open", target: self, action: #selector(openSession))
-        let modeItem = NSCustomTouchBarItem(identifier: modeID)
-        modeItem.view = modeButton
-        details.onOpen = { [weak self] session in self?.onOpen?(session) }
-        details.onInspectionChanged = { [weak self] in self?.updateModeButton() }
-        details.onDashboard = { [weak self] in self?.onDashboard?() }
-        details.onModel = { [weak self] session in self?.onModel?(session) }
-        bar.templateItems = [detailsItem, modeItem, openItem]
-        bar.defaultItemIdentifiers = [detailsID, modeID, openID]
-        bar.principalItemIdentifier = detailsID
-        return bar
-    }()
+    private var expanded: NSTouchBar { controls.bar }
 
     func setVisible(_ enabled: Bool) -> Bool {
         guard enabled != visible else { return true }
@@ -254,7 +253,8 @@ final class TouchBar: NSObject {
             refreshPresence()
             let timer = Timer(timeInterval: 1.0 / 24, repeats: true) { [weak self] _ in
                 guard let self, !screenSleeping, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-                if details.showsMascot { details.needsDisplay = true }
+                guard requestedBar === expanded, testRoute == nil else { return }
+                controls.redrawMascot()
             }
             RunLoop.main.add(timer, forMode: .common)
             animationTimer = timer
@@ -310,6 +310,14 @@ final class TouchBar: NSObject {
             self.requestedBar = nil
             requestedRoute = nil
         }
+        restoreCloseBox()
+    }
+
+    private func restoreCloseBox() {
+        if closeBoxSuppressed {
+            TouchBarBridge.setCloseBoxVisible(true)
+            closeBoxSuppressed = false
+        }
     }
 
     private func request(_ bar: NSTouchBar) -> Bool {
@@ -323,8 +331,17 @@ final class TouchBar: NSObject {
         if let requestedBar, requestedBar !== bar || requestedRoute != route {
             closeRequestedBar(dismiss: false)
         }
+        if bar === expanded {
+            controls.configure(route: route)
+            if !closeBoxSuppressed { closeBoxSuppressed = TouchBarBridge.setCloseBoxVisible(false) }
+        } else {
+            restoreCloseBox()
+        }
         let anchor = item == nil ? nil : identifier
-        guard TouchBarBridge.present(bar, route: route, anchor: anchor) else { return false }
+        guard TouchBarBridge.present(bar, route: route, anchor: anchor) else {
+            restoreCloseBox()
+            return false
+        }
         requestedBar = bar
         requestedRoute = route
         refreshPresence()
@@ -355,8 +372,8 @@ final class TouchBar: NSObject {
         onTestConfirmed?(confirmedRoute)
     }
 
-    func update(session: Session?, sessions: [Session], quotas: [String: ProviderQuota],
-                mode: TouchBarMode, quotaWarning: Int, attention: Int, demo: Bool, expandOnActivity: Bool) {
+    func update(session: Session?, quotas: [String: ProviderQuota],
+                quotaWarning: Int, attention: Int, demo: Bool, expandOnActivity: Bool) {
         let activityChanged = mascot.update(session: session)
         currentSession = session
         let mark = session.map { ModelMark(session: $0) } ?? ModelMark(nil)
@@ -371,9 +388,8 @@ final class TouchBar: NSObject {
         let label = session.map { "\($0.modelName), \($0.phaseLabel)" } ?? "No active AI sessions"
         let accessibilityLabel = demo ? "Demo, " + label : label
         trayButton.setAccessibilityLabel(accessibilityLabel)
-        details.update(focus: session, sessions: sessions, quotas: quotas, mode: mode, quotaWarning: quotaWarning, demo: demo)
-        updateModeButton()
-        details.needsDisplay = true
+        controls.configure(route: route)
+        controls.update(session: session, quotas: quotas, quotaWarning: quotaWarning, demo: demo)
         let phase = session.map { SessionMascot.motion(for: $0, at: Date()) }
         if testRoute == nil, pendingPresentation == nil,
            presentation.shouldPresent(activityChanged: activityChanged,
@@ -393,28 +409,34 @@ final class TouchBar: NSObject {
     }
 
     func tick() {
-        if mascot.update(session: currentSession) {
-            details.needsDisplay = true
-        }
-        if visible, !screenSleeping { details.needsDisplay = true }
+        let changed = mascot.update(session: currentSession)
+        guard visible, !screenSleeping, requestedBar === expanded, testRoute == nil else { return }
+        controls.refreshStats()
+        if changed || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { controls.redrawMascot() }
     }
 
-    private func updateModeButton() {
-        modeButton.title = details.inspectedID == nil ? (details.mode == .minimal ? "Full" : "Minimal") : "Back"
-    }
-
-    @objc private func cycleMode() {
-        if details.inspectedID != nil {
-            details.clearInspection()
-        } else {
-            onModeChange?(details.mode.next)
-        }
+    func refreshMascot() {
+        controls.redrawMascot()
     }
 
     @objc private func openFromTray() { _ = showDetails() }
 
-    @objc private func openSession() {
-        onOpen?(details.inspectedSession ?? currentSession)
+    private func handle(_ tile: TouchBarTile) {
+        // Target/action confirmation, deliberately contains no session content.
+        NSLog("InteractiveAITouchabar: native Touch Bar press %@", tile.title)
+        guard tile != .logo else { onDashboard?(); return }
+        guard let session = currentSession else { onDashboard?(); return }
+        switch tile {
+        case .logo: onDashboard?()
+        case .mascot:
+            mascot.react()
+            controls.redrawMascot()
+            onOpen?(session)
+        case .model: onModel?(session)
+        case .context: onDetail?(session, .context)
+        case .shortLimit, .longLimit: onDetail?(session, .limits)
+        case .time: onDetail?(session, .time)
+        }
     }
 }
 
@@ -466,66 +488,58 @@ private final class TouchBarMascot {
         let elapsed = reduceMotion ? 0 : now - animationStart
         let waveElapsed = waveStart.map { now - $0 }
         let waving = (waveElapsed ?? .infinity) < 0.7
-        if character == .codex, GPTPetSprite.enabled, let pet = GPTPetSprite.shared,
-           pet.draw(mood: mood, elapsed: reduceMotion ? 0 : (waving ? (waveElapsed ?? 0) : elapsed), waving: waving, in: bounds) {
+        if character == .codex, let pet = GPTPetSprite.active,
+           pet.draw(mood: mood, elapsed: reduceMotion ? 0 : (waving ? (waveElapsed ?? 0) : elapsed),
+                    waving: waving, in: bounds, reduceMotion: reduceMotion) {
             return true
         }
         let scene = Scene(skin: character == .claude ? .claude : .codex,
                           mood: waving ? .done : mood, t: waving && !reduceMotion ? (waveElapsed ?? 0) : elapsed, title: "", subtitle: "")
+        // Keep the original procedural mascot centered in its new wider lane.
+        let mascotWidth = min(bounds.width, 64)
         graphics.saveGState()
-        graphics.translateBy(x: bounds.minX, y: bounds.maxY)
+        graphics.translateBy(x: bounds.midX - mascotWidth / 2, y: bounds.maxY)
         graphics.scaleBy(x: 1, y: -1)
-        Renderer.draw(graphics, bounds: NSRect(origin: .zero, size: bounds.size), scene: scene, compact: compact)
+        Renderer.draw(graphics, bounds: NSRect(x: 0, y: 0, width: mascotWidth, height: bounds.height), scene: scene, compact: compact)
         graphics.restoreGState()
         return true
     }
 }
 
-// Transparent, separately accessible direct-touch regions over the shared drawing.
-private final class BarActionRegion: NSView, NSGestureRecognizerDelegate {
-    var onTap: (() -> Void)?
-    var onHold: (() -> Void)?
-    var onDoubleTap: (() -> Void)?
+enum TouchBarDetail: String {
+    case context = "Context window"
+    case limits = "Provider limits"
+    case time = "Session time"
+}
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        let tap = NSClickGestureRecognizer(target: self, action: #selector(tapped))
-        tap.allowedTouchTypes = .direct
-        tap.delegate = self
-        addGestureRecognizer(tap)
-        let hold = NSPressGestureRecognizer(target: self, action: #selector(held(_:)))
-        hold.allowedTouchTypes = .direct
-        hold.minimumPressDuration = 0.45
-        addGestureRecognizer(hold)
+private enum TouchBarTile: Int, CaseIterable, Hashable {
+    case logo, mascot, model, context, shortLimit, longLimit, time
+
+    var title: String {
+        switch self {
+        case .logo: return "Dashboard"
+        case .mascot: return "Return to session"
+        case .model: return "Change model"
+        case .context: return "Context window"
+        case .shortLimit: return "Short plan limit"
+        case .longLimit: return "Long plan limit"
+        case .time: return "Session time"
+        }
     }
-
-    required init?(coder: NSCoder) { nil }
-
-    func enableDoubleTap() {
-        let double = NSClickGestureRecognizer(target: self, action: #selector(doubleTapped))
-        double.numberOfClicksRequired = 2
-        double.allowedTouchTypes = .direct
-        addGestureRecognizer(double)
+    var id: NSTouchBarItem.Identifier {
+        NSTouchBarItem.Identifier("com.interactiveaitouchabar.tile.\(rawValue)")
     }
-
-    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
-                           shouldRequireFailureOf otherGestureRecognizer: NSGestureRecognizer) -> Bool {
-        if otherGestureRecognizer is NSPressGestureRecognizer { return true }
-        return (otherGestureRecognizer as? NSClickGestureRecognizer)?.numberOfClicksRequired == 2
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        guard let onTap else { return false }
-        onTap()
-        return true
-    }
-
-    @objc private func tapped() { onTap?() }
-    @objc private func doubleTapped() { onDoubleTap?() }
-    @objc private func held(_ gesture: NSPressGestureRecognizer) {
-        if gesture.state == .began { onHold?() }
+    // Widths are preferred, not required; AppKit can compress the native
+    // controls when a system-managed strip or inset reduces the available area.
+    func preferredWidth(fullWidth: Bool) -> CGFloat {
+        switch self {
+        case .logo: return fullWidth ? 52 : 40
+        case .mascot: return fullWidth ? 180 : 88
+        case .model: return fullWidth ? 210 : 140
+        case .context: return fullWidth ? 170 : 105
+        case .shortLimit, .longLimit: return fullWidth ? 120 : 80
+        case .time: return fullWidth ? 105 : 74
+        }
     }
 }
 
@@ -540,166 +554,224 @@ private func sessionColor(_ session: Session) -> NSColor {
     }
 }
 
-private final class TouchBarDetails: NSView {
-    private(set) var mode = TouchBarMode.activity
-    private(set) var inspectedID: String?
-    var inspectedSession: Session? { sessions.first { $0.id == inspectedID } }
-    var showsMascot: Bool { focus != nil || inspectedSession != nil }
-    var onOpen: ((Session) -> Void)?
-    var onInspectionChanged: (() -> Void)?
-    var onDashboard: (() -> Void)?
-    var onModel: ((Session) -> Void)?
-    private var focus: Session?
-    private var sessions: [Session] = []
-    private var quotas: [String: ProviderQuota] = [:]
-    private var demo = false
-    private var quotaWarning = 10
+// An ordinary native NSButton is the responder of every distinct bar item.
+// Images decorate the buttons; no overlay views or gesture recognizers
+// participate in hit testing. Targets remain retained for the bar lifetime.
+private final class TouchBarControls: NSObject {
+    var onAction: ((TouchBarTile) -> Void)?
     private let mascot: TouchBarMascot
-    private let inspectionMascot = TouchBarMascot()
-    private let logoRegion = BarActionRegion(frame: .zero)
-    private let mascotRegion = BarActionRegion(frame: .zero)
-    private let modelRegion = BarActionRegion(frame: .zero)
-    private let statsRegion = BarActionRegion(frame: .zero)
+    private var widths: [TouchBarTile: NSLayoutConstraint] = [:]
+    private var buttons: [TouchBarTile: NSButton] = [:]
+    private var signatures: [TouchBarTile: String] = [:]
+    private var session: Session?
+    private var quotas: [String: ProviderQuota] = [:]
+    private var quotaWarning = 10
+    private var demo = false
+    private var fullWidth = true
 
     init(mascot: TouchBarMascot) {
         self.mascot = mascot
-        super.init(frame: NSRect(x: 0, y: 0, width: 520, height: 30))
-        widthAnchor.constraint(equalToConstant: 520).isActive = true
-        for region in [logoRegion, mascotRegion, modelRegion, statsRegion] { addSubview(region) }
-        logoRegion.onTap = { [weak self] in self?.toggleInspection() }
-        logoRegion.onHold = { [weak self] in self?.onDashboard?() }
-        mascotRegion.onTap = { [weak self] in
-            guard let self, let session = selected else { return }
-            activeMascot.react()
-            needsDisplay = true
-            onOpen?(session)
+        super.init()
+        for tile in TouchBarTile.allCases {
+            let button = NSButton(title: "", target: self, action: #selector(pressed(_:)))
+            button.tag = tile.rawValue
+            button.setButtonType(.momentaryPushIn)
+            button.bezelStyle = .rounded
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleProportionallyDown
+            button.setAccessibilityLabel(tile.title)
+            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let width = button.widthAnchor.constraint(equalToConstant: tile.preferredWidth(fullWidth: true))
+            width.priority = .defaultHigh
+            width.isActive = true
+            widths[tile] = width
+            buttons[tile] = button
         }
-        mascotRegion.onHold = { [weak self] in self?.toggleInspection() }
-        mascotRegion.onDoubleTap = { [weak self] in
-            guard let self else { return }
-            activeMascot.react()
-            needsDisplay = true
-        }
-        mascotRegion.enableDoubleTap()
-        modelRegion.onTap = { [weak self] in
-            guard let self, let session = selected else { return }
-            onModel?(session)
-        }
-        modelRegion.onHold = modelRegion.onTap
-        statsRegion.onTap = { [weak self] in self?.toggleInspection() }
-        statsRegion.onHold = { [weak self] in self?.onDashboard?() }
-        layoutRegions()
     }
 
-    required init?(coder: NSCoder) { nil }
-    override var intrinsicContentSize: NSSize { NSSize(width: 520, height: 30) }
-    private var selected: Session? { inspectedSession ?? focus }
-    private var activeMascot: TouchBarMascot { inspectedSession == nil ? mascot : inspectionMascot }
-    private var minimal: Bool { mode == .minimal && inspectedID == nil }
+    lazy var bar: NSTouchBar = {
+        let bar = NSTouchBar()
+        let items: [NSTouchBarItem] = TouchBarTile.allCases.compactMap { tile -> NSTouchBarItem? in
+            guard let button = buttons[tile] else { return nil }
+            let item = NSCustomTouchBarItem(identifier: tile.id)
+            item.view = button
+            return item
+        }
+        bar.templateItems = Set(items)
+        bar.defaultItemIdentifiers = TouchBarTile.allCases.map(\.id)
+        return bar
+    }()
 
-    func update(focus: Session?, sessions: [Session], quotas: [String: ProviderQuota], mode: TouchBarMode,
-                quotaWarning: Int, demo: Bool) {
-        let focusChanged = self.focus?.id != focus?.id
-        let modeChanged = self.mode != mode || self.demo != demo
-        self.focus = focus
-        self.sessions = sessions
+    func configure(route: TouchBarRoute) {
+        let next = route == .fullWidth
+        guard next != fullWidth else { return }
+        fullWidth = next
+        for tile in TouchBarTile.allCases {
+            widths[tile]?.constant = tile.preferredWidth(fullWidth: next)
+        }
+        signatures.removeAll()
+        refreshStats()
+        redrawMascot()
+    }
+
+    func update(session: Session?, quotas: [String: ProviderQuota], quotaWarning: Int, demo: Bool) {
+        let old = self.session
+        self.session = session
         self.quotas = quotas
         self.quotaWarning = quotaWarning
         self.demo = demo
-        self.mode = mode
-        if modeChanged || focusChanged || (inspectedID != nil && inspectedSession == nil) { inspectedID = nil }
-        if let inspectedSession { inspectionMascot.update(session: inspectedSession) }
-        layoutRegions()
+        refreshStats()
+        if old?.id != session?.id || old?.phase != session?.phase || buttons[.mascot]?.image == nil {
+            redrawMascot()
+        }
     }
 
-    func clearInspection() {
-        inspectedID = nil
-        layoutRegions()
-        onInspectionChanged?()
-    }
-
-    private func toggleInspection() {
-        if inspectedID != nil { clearInspection(); return }
-        guard let focus else { return }
-        inspectedID = focus.id
-        inspectionMascot.update(session: focus)
-        layoutRegions()
-        onInspectionChanged?()
-    }
-
-    private func layoutRegions() {
-        logoRegion.frame = NSRect(x: minimal ? 275 : 0, y: 0, width: 36, height: 30)
-        mascotRegion.frame = NSRect(x: minimal ? 175 : 36, y: 0, width: minimal ? 100 : 58, height: 30)
-        modelRegion.frame = NSRect(x: 96, y: 0, width: 166, height: 30)
-        statsRegion.frame = NSRect(x: 265, y: 0, width: 255, height: 30)
-        for region in [logoRegion, mascotRegion, modelRegion, statsRegion] { region.isHidden = selected == nil }
-        modelRegion.isHidden = selected == nil || minimal
-        statsRegion.isHidden = selected == nil || minimal
-        logoRegion.setAccessibilityLabel("Agent details, " + (selected?.harness.name ?? "AI"))
-        mascotRegion.setAccessibilityLabel("Mascot, open session")
-        modelRegion.setAccessibilityLabel("Change model, " + (selected?.modelName ?? "Unknown"))
-        statsRegion.setAccessibilityLabel("Context and plan usage")
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let session = selected else {
-            drawText("Waiting for Codex or Claude Code", at: NSRect(x: 8, y: 7, width: 500, height: 16), size: 12)
+    // Model/usage data updates are independent of the animation clock.
+    func refreshStats() {
+        guard let session else {
+            setLogo(nil)
+            setText(.model, title: "No active agent", detail: "Codex / Claude")
+            setText(.context, title: "—", detail: "Context")
+            setText(.shortLimit, title: "—", detail: "Short limit")
+            setText(.longLimit, title: "—", detail: "Long limit")
+            setText(.time, title: "—", detail: "Session")
             return
         }
         let now = Date()
-        if inspectedSession != nil { inspectionMascot.update(session: session) }
-        let logoX: CGFloat = minimal ? 284 : 9
-        let mark = ModelMark(session: session)
-        ModelLogo.image(for: mark)?.draw(in: NSRect(x: logoX, y: 7, width: 17, height: 17))
-        if session.needsAttention {
-            drawText("!", at: NSRect(x: logoX + 17, y: 7, width: 9, height: 16), size: 10, color: .systemOrange, bold: true)
-        }
-        _ = activeMascot.draw(in: mascotRegion.frame, compact: true)
-        if minimal {
-            drawText(session.phaseLabel, at: NSRect(x: 315, y: 7, width: 170, height: 16), size: 11, color: sessionColor(session))
-            return
-        }
-        // The four regions share a single focused session. Keep the model
-        // identifier separate from the provider mark and from usage figures.
-        column(x: 99, width: 160, title: session.modelName + " ›",
-               detail: (demo ? "DEMO · " : "") + session.phaseLabel + " · " + compactDuration(session.elapsed(at: now)),
-               detailColor: sessionColor(session))
+        setLogo(session)
+        let detail = (demo ? "DEMO · " : "") + session.phaseLabel
+        setText(.model, title: session.modelName + "  ⌄", detail: detail,
+                detailColor: sessionColor(session), accessibility: "Change model, " + session.modelName + ", " + detail)
         let context = session.usage?.context
-        let contextValue = inspectedID == nil ? context?.remainingLabel : context?.display
-        column(x: 267, width: 85, title: contextValue ?? "Context —", detail: "Context")
+        var fraction: Double?
+        if let remaining = context?.remaining, let capacity = context?.capacity, capacity > 0 {
+            fraction = Double(remaining) / Double(capacity)
+        } else if let remainingPercent = context?.remainingPercent {
+            fraction = remainingPercent / 100
+        }
+        setText(.context, title: context?.remainingLabel ?? "Context —", detail: context?.display ?? "No report",
+                color: .systemCyan, progress: fraction)
         let quota = quotas[session.harness.rawValue]
-        let limits = Array((quota?.sortedLimits() ?? []).prefix(2))
-        for index in 0..<2 {
-            let x: CGFloat = 355 + CGFloat(index) * 81
+        let limits = quota?.sortedLimits() ?? []
+        for (index, tile) in [TouchBarTile.shortLimit, .longLimit].enumerated() {
             guard limits.indices.contains(index) else {
-                column(x: x, width: 79, title: "—", detail: index == 0 ? "Plan usage" : "")
+                setText(tile, title: "—", detail: index == 0 ? "Short limit" : "Long limit")
                 continue
             }
             let limit = limits[index]
             let expired = limit.resetsAt.map { $0 <= now } ?? false
             let stale = quota?.stale(at: now) ?? true
-            let color: NSColor = expired || stale ? .lightGray : limit.remainingPercent <= quotaWarning ? .systemRed
-                : limit.remainingPercent <= 30 ? .systemOrange : .systemGreen
+            let color: NSColor
+            if expired || stale { color = .lightGray }
+            else if limit.remainingPercent <= quotaWarning { color = .systemRed }
+            else if limit.remainingPercent <= 30 { color = .systemOrange }
+            else { color = .systemGreen }
             let label = limit.label.replacingOccurrences(of: " limit", with: "")
             let amount = expired ? "—" : "\(limit.remainingPercent)%"
-            let reset = expired ? "Refresh" : stale ? "Stale" : limit.resetsAt.map { compactDuration($0.timeIntervalSince(now)) } ?? "No reset"
-            column(x: x, width: 79, title: label + " " + amount, detail: reset, titleColor: color)
+            let reset: String
+            if expired { reset = "Refresh" }
+            else if stale { reset = "Stale" }
+            else { reset = limit.resetsAt.map { compactDuration($0.timeIntervalSince(now)) + " reset" } ?? "No reset" }
+            let progress: Double? = expired || stale ? nil : Double(limit.remainingPercent) / 100
+            setText(tile, title: label + "  " + amount, detail: reset, color: color, progress: progress)
         }
+        setText(.time, title: compactDuration(session.elapsed(at: now)), detail: "Session time")
     }
 
-    private func column(x: CGFloat, width: CGFloat, title: String, detail: String,
-                        titleColor: NSColor = .white, detailColor: NSColor = .lightGray) {
-        drawText(title, at: NSRect(x: x, y: 15, width: width, height: 13), size: 10, color: titleColor, bold: true)
-        drawText(detail, at: NSRect(x: x, y: 2, width: width, height: 13), size: 9, color: detailColor)
+    func redrawMascot() {
+        guard let button = buttons[.mascot] else { return }
+        guard session != nil else {
+            setText(.mascot, title: "AI", detail: "Idle")
+            return
+        }
+        signatures.removeValue(forKey: .mascot)
+        button.setAccessibilityLabel("Return to session, " + (session?.title ?? "AI"))
+        let size = imageSize(.mascot)
+        // Raster content is generated separately from the native responder.
+        // The cached pet frames are reused and only the mascot button changes.
+        let image = NSImage(size: size, flipped: false) { [weak self] bounds in
+            guard let self else { return false }
+            return mascot.draw(in: bounds, compact: true)
+        }
+        image.isTemplate = false
+        button.image = image
+    }
+
+    private func imageSize(_ tile: TouchBarTile) -> NSSize {
+        NSSize(width: max(20, tile.preferredWidth(fullWidth: fullWidth) - 12), height: 26)
+    }
+
+    private func setLogo(_ session: Session?) {
+        guard let button = buttons[.logo] else { return }
+        let key = (session?.harness.rawValue ?? "none") + (session?.needsAttention == true ? "!" : "")
+        guard signatures[.logo] != key else { return }
+        signatures[.logo] = key
+        let logo = session.flatMap { ModelLogo.image(for: ModelMark(session: $0)) }
+        let attention = session?.needsAttention == true
+        let image = NSImage(size: imageSize(.logo), flipped: false) { rect in
+            if let logo {
+                let x = rect.midX - 10
+                logo.draw(in: NSRect(x: x, y: 3, width: 20, height: 20))
+            } else {
+                drawTileText("AI", at: rect.insetBy(dx: 2, dy: 5), size: 12, bold: true)
+            }
+            if attention {
+                NSColor.systemOrange.setFill()
+                NSBezierPath(ovalIn: NSRect(x: rect.maxX - 6, y: 20, width: 5, height: 5)).fill()
+            }
+            return true
+        }
+        image.isTemplate = false
+        button.image = image
+        button.setAccessibilityLabel("Open dashboard, " + (session?.harness.name ?? "AI"))
+    }
+
+    private func setText(_ tile: TouchBarTile, title: String, detail: String, color: NSColor = .white,
+                         detailColor: NSColor = .lightGray, progress: Double? = nil, accessibility: String? = nil) {
+        guard let button = buttons[tile] else { return }
+        let signature = [title, detail, color.description, detailColor.description, String(progress ?? -1)].joined(separator: "|")
+        guard signatures[tile] != signature else { return }
+        signatures[tile] = signature
+        let size = imageSize(tile)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let hasProgress = progress != nil
+            let x: CGFloat = 3
+            let width = rect.width - 2 * x
+            drawTileText(title, at: NSRect(x: x, y: 12, width: width, height: 14),
+                         size: 12, color: color, bold: true)
+            drawTileText(detail, at: NSRect(x: x, y: hasProgress ? 3 : 0, width: width, height: 11),
+                         size: 9, color: detailColor)
+            if let progress {
+                let track = NSRect(x: x, y: 0, width: width, height: 2)
+                NSColor.white.withAlphaComponent(0.2).setFill()
+                NSBezierPath(roundedRect: track, xRadius: 1, yRadius: 1).fill()
+                let value = max(0, min(1, progress))
+                if value > 0 {
+                    color.setFill()
+                    let fill = NSRect(x: x, y: 0, width: width * CGFloat(value), height: 2)
+                    NSBezierPath(roundedRect: fill, xRadius: 1, yRadius: 1).fill()
+                }
+            }
+            return true
+        }
+        image.isTemplate = false
+        button.image = image
+        button.setAccessibilityLabel(accessibility ?? tile.title + ", " + title + ", " + detail)
+    }
+
+    @objc private func pressed(_ sender: NSButton) {
+        guard let tile = TouchBarTile(rawValue: sender.tag) else { return }
+        onAction?(tile)
     }
 }
 
-private func drawText(_ value: String, at rect: NSRect, size: CGFloat, color: NSColor = .white, bold: Bool = false) {
+private func drawTileText(_ value: String, at rect: NSRect, size: CGFloat, color: NSColor = .white, bold: Bool = false) {
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineBreakMode = .byTruncatingTail
+    paragraph.alignment = .center
     let text = NSAttributedString(string: value, attributes: [
-        .foregroundColor: color, .font: NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .semibold : .regular),
+        .foregroundColor: color, .font: NSFont.systemFont(ofSize: size, weight: bold ? .semibold : .regular),
         .paragraphStyle: paragraph
     ])
     text.draw(in: rect)
