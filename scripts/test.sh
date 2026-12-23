@@ -2,6 +2,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+python3 -m unittest discover -s Tests -p 'test_*.py'
+
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 

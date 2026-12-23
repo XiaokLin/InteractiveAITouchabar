@@ -4,7 +4,8 @@ import Foundation
 struct SessionTests {
     static func main() throws {
         let tests = SessionTests()
-        try tests.testHermesChangesItsModelWithoutChangingHarness()
+        try tests.testLegacyLedgerDropsOnlyUnsupportedHarness()
+        try tests.testFreshPromptVerifiesOnlySelectedHarness()
         try tests.testClaudeModelSwitchPreservesPermissionState()
         try tests.testApprovalOutranksPinAndOldestWaitGoesFirst()
         tests.testClosedSessionRejectsLateEventsAndCanResume()
@@ -15,10 +16,11 @@ struct SessionTests {
         tests.testDemoShowsTwoModelsThenApproval()
         try tests.testClaudeUsageTracksTheContextAndQuotas()
         try tests.testCodexReadsUsageFromItsRollout()
-        try tests.testHermesUsesReportedModelAndDropsContextOnSwitch()
+        try tests.testClaudeModelSwitchDropsOldContext()
+        try tests.testStaleApprovalAndLocalDismissal()
         try tests.testMascotTracksServingModelAndPhase()
         tests.testNewlyOpenedSessionCanReplaceAnOlderFinishedSession()
-        print("14 session tests passed.")
+        print("16 session tests passed.")
     }
 
     private func require<T>(_ value: T?, line: UInt = #line) throws -> T {
@@ -31,19 +33,58 @@ struct SessionTests {
 
     private let time = Date(timeIntervalSince1970: 1_800_000_000)
 
-    private func testHermesChangesItsModelWithoutChangingHarness() throws {
+    private func testLegacyLedgerDropsOnlyUnsupportedHarness() throws {
         var ledger = SessionLedger()
-        ledger.apply(try require(Hooks.event(.hermes, [
-            "session_id": "hermes-1", "hook_event_name": "pre_llm_call", "model": "deepseek/deepseek-v4"
-        ], environment: [:], time: time)))
-        ledger.apply(try require(Hooks.event(.hermes, [
-            "session_id": "hermes-1", "hook_event_name": "pre_llm_call", "model": "anthropic/claude-sonnet-5"
-        ], environment: [:], time: time.addingTimeInterval(1))))
-        let session = try require(ledger.visible(at: time.addingTimeInterval(2)).first)
-        precondition(session.harness == .hermes)
-        precondition(session.phase == .working)
-        precondition(ModelMark(session.model).shortName == "S")
-        precondition(session.phaseSince == time)
+        ledger.apply(SessionEvent(harness: .codex, sessionID: "one", change: .phase(.working),
+                                  model: "gpt-6.2", time: time))
+        ledger.apply(SessionEvent(harness: .claude, sessionID: "two", change: .phase(.ready),
+                                  model: "claude-sonnet-5", time: time))
+        let encoded = try JSONEncoder().encode(ledger)
+        var root = try require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var sessions = try require(root["sessions"] as? [String: Any])
+        var legacy = try require(sessions["codex:one"] as? [String: Any])
+        legacy["harness"] = "hermes"
+        legacy["id"] = "hermes:legacy"
+        sessions["hermes:legacy"] = legacy
+        root["sessions"] = sessions
+        root["closed"] = ["hermes:closed": time.timeIntervalSinceReferenceDate]
+        // Old snapshots do not have verification metadata.
+        root.removeValue(forKey: "lastEvents")
+        root.removeValue(forKey: "lastPrompts")
+        let data = try JSONSerialization.data(withJSONObject: root)
+        let migrated = try JSONDecoder().decode(SessionLedger.self, from: data)
+        precondition(migrated.sessions.count == 2)
+        precondition(migrated.sessions["codex:one"]?.model == "gpt-6.2")
+        precondition(migrated.sessions["claude:two"]?.model == "claude-sonnet-5")
+        precondition(!SessionLedger.isSupportedKey("hermes:legacy"))
+        precondition(SessionLedger.isSupportedKey("claude:two"))
+        let roundTrip = try JSONEncoder().encode(migrated)
+        precondition(!String(decoding: roundTrip, as: UTF8.self).contains("hermes"))
+    }
+
+    private func testFreshPromptVerifiesOnlySelectedHarness() throws {
+        var ledger = SessionLedger()
+        let old = try require(Hooks.event(.codex, [
+            "session_id": "c", "hook_event_name": "UserPromptSubmit"
+        ], environment: [:], time: time))
+        ledger.apply(old)
+        let start = time.addingTimeInterval(1)
+        ledger.apply(try require(Hooks.event(.claude, [
+            "session_id": "a", "hook_event_name": "UserPromptSubmit"
+        ], environment: [:], time: time.addingTimeInterval(2))))
+        ledger.apply(try require(Hooks.event(.codex, [
+            "session_id": "c", "hook_event_name": "PostModelRequest"
+        ], environment: [:], time: time.addingTimeInterval(3))))
+        precondition(!ledger.verifiedPrompt(from: .codex, after: start))
+        precondition(ledger.verifiedPrompt(from: .claude, after: start))
+        precondition(ledger.lastEvents["codex"]! > start)
+        ledger.apply(try require(Hooks.event(.codex, [
+            "session_id": "c", "hook_event_name": "UserPromptSubmit"
+        ], environment: [:], time: time.addingTimeInterval(4))))
+        precondition(ledger.verifiedPrompt(from: .codex, after: start))
+        // Evidence is retained even after visible session history expires.
+        ledger.prune(at: time.addingTimeInterval(24 * 60 * 60))
+        precondition(ledger.sessions.isEmpty && ledger.lastPrompts["codex"] != nil)
     }
 
     private func testClaudeModelSwitchPreservesPermissionState() throws {
@@ -60,15 +101,23 @@ struct SessionTests {
 
     private func testApprovalOutranksPinAndOldestWaitGoesFirst() throws {
         var ledger = SessionLedger()
-        ledger.apply(SessionEvent(harness: .hermes, sessionID: "same", change: .phase(.working), time: time))
+        ledger.apply(SessionEvent(harness: .codex, sessionID: "pinned", change: .phase(.working), time: time))
         ledger.apply(SessionEvent(harness: .codex, sessionID: "same", change: .phase(.waiting), time: time))
         ledger.apply(SessionEvent(harness: .claude, sessionID: "same", change: .phase(.waiting),
                                   time: time.addingTimeInterval(1)))
         ledger.apply(SessionEvent(harness: .codex, sessionID: "same", change: .phase(.waiting),
                                   time: time.addingTimeInterval(2)))
+        let pin = "codex:pinned"
         let sessions = ledger.visible(at: time.addingTimeInterval(3))
         precondition(sessions.count == 3)
-        precondition(SessionLedger.focus(sessions, pin: "hermes:same")?.id == "codex:same")
+        precondition(SessionLedger.focus(sessions, pin: pin)?.id == "codex:same")
+        ledger.apply(SessionEvent(harness: .codex, sessionID: "same", change: .phase(.working),
+                                  time: time.addingTimeInterval(4)))
+        precondition(SessionLedger.focus(ledger.visible(at: time.addingTimeInterval(4)), pin: pin)?.id == "claude:same")
+        ledger.apply(try require(Hooks.event(.claude, [
+            "session_id": "same", "hook_event_name": "Interrupt"
+        ], environment: [:], time: time.addingTimeInterval(5))))
+        precondition(SessionLedger.focus(ledger.visible(at: time.addingTimeInterval(5)), pin: pin)?.id == pin)
     }
 
     private func testClosedSessionRejectsLateEventsAndCanResume() {
@@ -143,7 +192,7 @@ struct SessionTests {
     private func testDemoShowsTwoModelsThenApproval() {
         let first = DemoScenario.sonnet
         let steps = [first, first.next, first.next.next]
-        let focus = steps.map { SessionLedger.focus($0.sessions, pin: DemoScenario.pinnedSession) }
+        let focus = steps.map { SessionLedger.focus($0.sessions, pin: $0.pinnedSession) }
         precondition(focus.map { ModelMark($0?.model).shortName } == ["S", "GPT", "GPT"])
         precondition(focus.last.flatMap { $0 }?.phase == .waiting)
     }
@@ -182,48 +231,57 @@ struct SessionTests {
         precondition(usage.limits?.first?.remaining == "74% left")
     }
 
-    private func testHermesUsesReportedModelAndDropsContextOnSwitch() throws {
+    private func testClaudeModelSwitchDropsOldContext() throws {
         var ledger = SessionLedger()
-        ledger.apply(SessionEvent(harness: .hermes, sessionID: "one", change: .phase(.working),
-                                  model: "deepseek-v4", usage: UsageStats(context: ContextStats(used: 2000, capacity: 64_000)),
+        ledger.apply(SessionEvent(harness: .claude, sessionID: "one", change: .phase(.working),
+                                  model: "claude-sonnet-5", usage: UsageStats(context: ContextStats(used: 2000, capacity: 64_000)),
                                   time: time))
-        let start = try require(Hooks.event(.hermes, [
-            "session_id": "one", "hook_event_name": "pre_api_request", "model": "gpt-6.2-astra"
-        ], environment: [:], time: time.addingTimeInterval(1)))
-        ledger.apply(start)
-        precondition(ledger.visible(at: time.addingTimeInterval(1)).first?.usage?.context == nil)
+        ledger.apply(try require(Hooks.event(.claude, [
+            "session_id": "one", "hook_event_name": "PostModelSwitch", "to_model": "claude-opus-5-5"
+        ], environment: [:], time: time.addingTimeInterval(1))))
+        let session = try require(ledger.visible(at: time.addingTimeInterval(2)).first)
+        precondition(session.usage?.context == nil)
+        precondition(session.model == "claude-opus-5-5")
+        precondition(session.phase == .working)
+    }
 
-        var estimate = start
-        estimate.time = time.addingTimeInterval(1.5)
-        estimate.usage = ReportedUsage.hermes(["estimated_input_tokens": 1000])
-        ledger.apply(estimate)
-        precondition(ledger.visible(at: time.addingTimeInterval(2)).first?.usage?.context?.estimated == true)
-
-        let reply = try require(Hooks.event(.hermes, [
-            "session_id": "one", "hook_event_name": "post_api_request", "model": "openai/gpt-6.2-astra",
-            "context_window": 192_000, "usage": ["prompt_tokens": 1200, "total_tokens": 1800]
-        ], environment: [:], time: time.addingTimeInterval(2)))
-        ledger.apply(reply)
-        let session = try require(ledger.visible(at: time.addingTimeInterval(3)).first)
-        precondition(session.harness == .hermes)
-        precondition(session.model == "openai/gpt-6.2-astra")
-        precondition(ModelMark(session.model).logo == "openai")
-        precondition(session.usage?.context?.remaining == 190_800)
-        precondition(session.usage?.context?.estimated == false)
-        precondition(session.usage?.requestTokens == 1800)
-        precondition(session.elapsed(at: time.addingTimeInterval(3)) == 3)
+    private func testStaleApprovalAndLocalDismissal() throws {
+        var ledger = SessionLedger()
+        ledger.apply(SessionEvent(harness: .codex, sessionID: "pin", change: .phase(.working), time: time))
+        let request = SessionEvent(harness: .claude, sessionID: "a", change: .phase(.waiting),
+                                   requestID: "tool1", time: time)
+        ledger.apply(request)
+        let wait = try require(ledger.sessions["claude:a"])
+        ledger.dismissAlert(id: wait.id, phaseSince: wait.phaseSince, requestID: wait.requestID)
+        precondition(ledger.sessions["claude:a"]?.phase == .waiting)
+        precondition(SessionLedger.focus(ledger.visible(at: time), pin: "codex:pin")?.id == "codex:pin")
+        var duplicate = request
+        duplicate.time = time.addingTimeInterval(2)
+        ledger.apply(duplicate)
+        precondition(ledger.sessions["claude:a"]?.needsAttention == false)
+        var fresh = duplicate
+        fresh.requestID = "tool2"
+        fresh.time = time.addingTimeInterval(3)
+        ledger.apply(fresh)
+        precondition(ledger.sessions["claude:a"]?.needsAttention == true)
+        ledger.dismissAlert(id: wait.id, phaseSince: wait.phaseSince, requestID: wait.requestID)
+        precondition(ledger.sessions["claude:a"]?.needsAttention == true)
+        let stale = ledger.visible(at: time.addingTimeInterval(1804))
+        precondition(stale.first(where: { $0.id == "claude:a" })?.phase == .waiting)
+        precondition(SessionLedger.focus(stale, pin: "codex:pin")?.id == "codex:pin")
     }
 
     private func testMascotTracksServingModelAndPhase() throws {
         var ledger = SessionLedger()
-        ledger.apply(SessionEvent(harness: .hermes, sessionID: "one", change: .phase(.working),
+        ledger.apply(SessionEvent(harness: .codex, sessionID: "one", change: .phase(.working),
                                   model: "gpt-6.2-astra", time: time))
         let astra = try require(ledger.visible(at: time).first)
         precondition(SessionMascot(session: astra) == .codex)
         precondition(SessionMascot.motion(for: astra, at: time) == .working)
         precondition(SessionMascot.motion(for: astra, at: time.addingTimeInterval(1500)) == .ready)
 
-        ledger.apply(SessionEvent(harness: .hermes, sessionID: "one", change: .phase(.done),
+        ledger.apply(SessionEvent(harness: .codex, sessionID: "one", change: .end, time: time.addingTimeInterval(19)))
+        ledger.apply(SessionEvent(harness: .claude, sessionID: "one", change: .phase(.done),
                                   model: "claude-sonnet-5", time: time.addingTimeInterval(20)))
         let sonnet = try require(ledger.visible(at: time.addingTimeInterval(20)).first)
         precondition(SessionMascot(session: sonnet) == .claude)
@@ -233,7 +291,7 @@ struct SessionTests {
 
     private func testNewlyOpenedSessionCanReplaceAnOlderFinishedSession() {
         var ledger = SessionLedger()
-        ledger.apply(SessionEvent(harness: .hermes, sessionID: "done", change: .phase(.done), time: time))
+        ledger.apply(SessionEvent(harness: .codex, sessionID: "done", change: .phase(.done), time: time))
         ledger.apply(SessionEvent(harness: .claude, sessionID: "fresh", change: .phase(.ready),
                                   time: time.addingTimeInterval(1)))
         precondition(SessionLedger.focus(ledger.visible(at: time.addingTimeInterval(2)), pin: nil)?.id == "claude:fresh")

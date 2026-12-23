@@ -5,7 +5,7 @@ import QuartzCore
 enum ModelLogo {
     private static let images: [String: NSImage] = {
         var logos: [String: NSImage] = [:]
-        for name in ["openai", "claude", "deepseek", "gemini"] {
+        for name in ["openai", "claude"] {
             guard let url = Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "Logos"),
                   let image = NSImage(contentsOf: url) else { continue }
             logos[name] = image
@@ -93,7 +93,7 @@ final class TouchBar: NSObject, NSTouchBarDelegate {
         chip.attention = attention
         chip.demo = demo
         chip.needsDisplay = true
-        let label = session.map { "\($0.modelName), \($0.phase.label)" } ?? "No active AI sessions"
+        let label = session.map { "\($0.modelName), \($0.phaseLabel)" } ?? "No active AI sessions"
         let accessibilityLabel = demo ? "Demo, " + label : label
         chip.setAccessibilityLabel(accessibilityLabel)
         details.session = session
@@ -227,15 +227,15 @@ private final class TouchBarChip: NSView, NSGestureRecognizerDelegate {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.white.withAlphaComponent(0.15).setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 5, yRadius: 5).fill()
-        let mark = ModelMark(session?.model)
+        let mark = session.map { ModelMark(session: $0) } ?? ModelMark(nil)
         let drewMascot = mascot.draw(in: NSRect(x: 2, y: 1, width: 43, height: 28), compact: true)
         if drewMascot {
             if let logo = ModelLogo.image(for: mark) {
                 logo.draw(in: NSRect(x: 46, y: 12, width: 13, height: 13))
             }
-            let tag = demo ? "Demo" : session?.phase == .waiting ? "!" + (attention > 1 ? String(min(attention, 9)) : "") : ""
+            let tag = demo ? "Demo" : session?.needsAttention == true ? "!" + (attention > 1 ? String(min(attention, 9)) : "") : ""
             drawText(tag, at: NSRect(x: 44, y: 1, width: 18, height: 10), size: 7,
-                     color: session?.phase == .waiting ? .systemOrange : .white, bold: true)
+                     color: session?.needsAttention == true ? .systemOrange : .white, bold: true)
         } else {
             if let logo = ModelLogo.image(for: mark) {
                 logo.draw(in: NSRect(x: 10, y: 5, width: 20, height: 20))
@@ -244,7 +244,7 @@ private final class TouchBarChip: NSView, NSGestureRecognizerDelegate {
             }
             let status = demo ? "Demo" : session?.phase.indicator ?? "·"
             drawText(status, at: NSRect(x: 34, y: 7, width: 29, height: 16), size: demo ? 9 : 12,
-                     color: session?.phase == .waiting ? .systemOrange : .white, bold: true)
+                     color: session?.needsAttention == true ? .systemOrange : .white, bold: true)
         }
     }
 
@@ -281,7 +281,7 @@ private final class TouchBarDetails: NSView {
             drawText("No active AI sessions", at: NSRect(x: 8, y: 7, width: 570, height: 16), size: 12)
             return
         }
-        let mark = ModelMark(session.model)
+        let mark = ModelMark(session: session)
         if !mascot.draw(in: NSRect(x: 2, y: 0, width: 73, height: 30), compact: false),
            let logo = ModelLogo.image(for: mark) {
             logo.draw(in: NSRect(x: 24, y: 5, width: 20, height: 20))
@@ -290,19 +290,26 @@ private final class TouchBarDetails: NSView {
         let context = session.usage?.context
         let left = context?.remainingLabel
         let limits = session.usage?.activeLimits(at: now) ?? []
-        let quota = limits.map {
-            $0.label.replacingOccurrences(of: " limit", with: "") + " \($0.remainingPercent)%"
+        // A reset belongs to its own window. Never show a combined quota with
+        // the earliest reset of an unrelated window.
+        let quota = limits.first
+        if session.needsAttention {
+            column(x: 76, width: 174, title: "Approval required", detail: session.harness.name)
+            column(x: 252, width: 168, title: session.title, detail: session.modelName)
+            column(x: 423, width: 162, title: session.destination?.label ?? "Open agent manually",
+                   detail: "No action is approved here")
+            return
         }
-        let reset = limits.compactMap(\.resetsAt).min().map { "Left · resets in " + compactDuration($0.timeIntervalSince(now)) }
-        column(x: 76, width: 121, title: session.modelName, detail: demo ? "Demo · " + session.harness.name : session.harness.name)
+        column(x: 76, width: 121, title: session.modelName,
+               detail: session.phase == .waiting ? session.phaseLabel : demo ? "Demo · " + session.harness.name : session.harness.name)
         column(x: 201, width: 137, title: left ?? "Context",
                detail: left == nil ? context?.display ?? "Unavailable" : (context?.display ?? "") + " context")
-        column(x: 341, width: 131, title: quota.isEmpty ? "Plan limits" : quota.joined(separator: " · "),
-               detail: reset ?? (quota.isEmpty ? "Unavailable" : "Remaining"))
+        column(x: 341, width: 131, title: quota.map { $0.label + " " + $0.remaining } ?? "Plan limits",
+               detail: quota?.resetDescription(at: now) ?? (quota == nil ? "Unavailable" : "Reset unavailable"))
         let total = session.usage?.sessionTokens.map { compactTokens($0) + " session tokens" }
             ?? session.usage?.requestTokens.map { compactTokens($0) + " last request" }
         column(x: 478, width: 107, title: compactDuration(session.elapsed(at: now)) + " elapsed",
-               detail: total ?? session.phase.label)
+               detail: total ?? session.phaseLabel)
     }
 
     private func column(x: CGFloat, width: CGFloat, title: String, detail: String) {

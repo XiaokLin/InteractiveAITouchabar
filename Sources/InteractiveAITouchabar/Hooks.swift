@@ -34,36 +34,25 @@ enum Hooks {
             if fields["source"] as? String == "compact" { return nil }
             change = .phase(.ready)
         case (.codex, "UserPromptSubmit"), (.claude, "UserPromptSubmit"),
-             (.codex, "PostToolUse"), (.claude, "PostToolUse"), (.claude, "PostToolUseFailure"),
-             (.hermes, "pre_llm_call"):
+             (.codex, "PostToolUse"), (.claude, "PostToolUse"), (.claude, "PostToolUseFailure"):
             change = .phase(.working)
         case (.codex, "PreModelRequest"), (.codex, "PostModelRequest"):
             if let agent = fields["agent_type"] as? String, !["root", "main"].contains(agent) { return nil }
             change = name == "PreModelRequest" ? .phase(.working) : .updateModel
-        case (.hermes, "pre_api_request"):
-            change = .phase(.working)
-        case (.hermes, "post_api_request"):
-            change = .updateModel
         case (.codex, "PermissionRequest"), (.claude, "PermissionRequest"):
             change = .phase(.waiting)
         case (.claude, "Notification"):
             guard fields["notification_type"] as? String == "permission_prompt" else { return nil }
             change = .phase(.waiting)
-        case (.codex, "Stop"), (.claude, "Stop"), (.hermes, "post_llm_call"):
+        case (.codex, "Stop"), (.claude, "Stop"):
             change = .phase(.done)
-        case (.codex, "Interrupt"):
+        case (.codex, "Interrupt"), (.claude, "Interrupt"):
             change = .phase(.interrupted)
         case (.claude, "StopFailure"):
             change = .phase(.failed)
-        case (.hermes, "on_session_end"):
-            if fields["interrupted"] as? Bool == true {
-                change = .phase(.interrupted)
-            } else {
-                change = .phase(fields["completed"] as? Bool == true ? .done : .failed)
-            }
         case (.claude, "PostModelSwitch"), (.claude, "StatusLine"):
             change = .updateModel
-        case (.codex, "SessionEnd"), (.claude, "SessionEnd"), (.hermes, "on_session_finalize"):
+        case (.codex, "SessionEnd"), (.claude, "SessionEnd"):
             change = .end
         default:
             return nil
@@ -74,7 +63,6 @@ enum Hooks {
         let usage: UsageStats?
         switch (harness, name) {
         case (.claude, "StatusLine"): usage = ReportedUsage.claude(fields)
-        case (.hermes, "pre_api_request"), (.hermes, "post_api_request"): usage = ReportedUsage.hermes(fields)
         default: usage = nil
         }
         let project = (fields["cwd"] as? String)
@@ -84,7 +72,9 @@ enum Hooks {
         return SessionEvent(
             harness: harness, sessionID: id, change: change, model: model, project: project,
             destination: destination(for: harness, id: id, environment: environment),
-            usage: usage, time: time
+            usage: usage,
+            requestID: change == .phase(.waiting) ? token(fields["tool_use_id"] ?? fields["call_id"], limit: 160, punctuation: "-_:.") : nil,
+            verificationPrompt: name == "UserPromptSubmit", time: time
         )
     }
 
