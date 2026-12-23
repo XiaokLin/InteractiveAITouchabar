@@ -86,7 +86,7 @@ enum PixelMascotScene {
 
     static func drawPet(in bounds: CGRect, cue: MascotCue, elapsed: Double, waving: Bool, reduceMotion: Bool, context: CGContext) {
         let walk = MascotWalk.at(elapsed, enabled: cue == .idle && !waving && !reduceMotion && bounds.width >= 75)
-        let size = min(24, bounds.height, bounds.width)
+        let size = min(CGFloat(24), min(bounds.height, bounds.width))
         let x = (bounds.minX + (bounds.width - size) * walk.position).rounded()
         let canvas = PixelCanvas(context, CGRect(x: x, y: bounds.midY - size / 2, width: size, height: size),
                                  flipped: walk.direction < 0)

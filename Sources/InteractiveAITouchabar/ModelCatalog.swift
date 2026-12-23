@@ -31,7 +31,7 @@ enum ModelCatalog {
         if session.harness == .claude {
             // Resolve moving version aliases inside the installed agent itself.
             // Actual availability/effort is determined by its /model picker.
-            options = ["opus", "sonnet", "haiku"].map {
+            options = ["fable", "opus", "sonnet", "haiku"].map {
                 PickerModel(id: $0, title: $0.capitalized,
                             efforts: claudeFallback, verifiedCatalog: false)
             }
@@ -45,7 +45,7 @@ enum ModelCatalog {
             }
         }
         if let current = session.model, !options.contains(where: { sameModel($0.id, current) }) {
-            options.insert(PickerModel(id: current, title: current, efforts: session.harness == .codex ? codexFallback : claudeFallback,
+            options.insert(PickerModel(id: current, title: current, efforts: session.harness == .codex ? codexFallback : claudeEfforts(for: current),
                                        verifiedCatalog: false), at: 0)
         }
         return Array(options.prefix(60))
@@ -56,6 +56,15 @@ enum ModelCatalog {
         if let id = session.model, let match = options.first(where: { sameModel($0.id, id) }) { return match }
         return PickerModel(id: session.model ?? "current", title: session.modelName,
                            efforts: session.harness == .codex ? codexFallback : claudeFallback, verifiedCatalog: false)
+    }
+
+    private static func claudeEfforts(for model: String) -> [String] {
+        let name = model.lowercased()
+        if name.contains("opus-4-6") || name.contains("sonnet-4-6") {
+            return ["low", "medium", "high", "max"]
+        }
+        if name.contains("haiku-4-5") { return [] }
+        return claudeFallback
     }
 
     private static func codexModels() -> [PickerModel] {

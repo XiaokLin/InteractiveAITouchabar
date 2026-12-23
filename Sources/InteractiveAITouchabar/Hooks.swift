@@ -85,7 +85,7 @@ enum Hooks {
             .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).lastPathComponent }
             .map { String($0.filter { !$0.isNewline && !$0.isASCIIControl }.prefix(80)) }
             .flatMap { $0.isEmpty ? nil : $0 }
-        return SessionEvent(
+        var event = SessionEvent(
             harness: harness, sessionID: id, change: change, model: model, project: project,
             destination: destination(for: harness, id: id, environment: environment),
             usage: usage,
@@ -94,11 +94,12 @@ enum Hooks {
             toolStarted: name == "PreToolUse",
             completedToolID: ["PostToolUse", "PostToolUseFailure"].contains(name)
                 ? token(fields["tool_use_id"] ?? fields["call_id"], limit: 160, punctuation: "-_:.") : nil,
-            resumed: name == "SessionStart" && (fields["source"] as? String) == "resume",
-            effort: reportedEffort(fields),
-            effortObserved: name == "StatusLine",
             time: time
         )
+        event.resumed = name == "SessionStart" && (fields["source"] as? String) == "resume"
+        event.effort = reportedEffort(fields)
+        event.effortObserved = name == "StatusLine"
+        return event
     }
 
     // Inspect a bounded tail of the transcript and retain only the model ID.

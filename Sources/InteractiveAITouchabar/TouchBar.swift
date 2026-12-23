@@ -554,6 +554,15 @@ final class TouchBar: NSObject {
             }))
         }
         if !effortOnly {
+            if efforts.isEmpty && session.harness == .claude {
+                buttons.append(PickerButton(title: "Copy model", width: 104, action: { [weak self] in
+                    guard let self else { return }
+                    let command = "/model " + model.id
+                    let copied = copyCommand(command)
+                    let message = demoMode ? "Demo: " + command : copied ? "Copied " + command + " — paste in agent" : "Clipboard unavailable"
+                    pickerPage(session, buttons: [PickerButton(title: message, width: 300, action: nil)])
+                }))
+            }
             buttons.append(PickerButton(title: "Models", width: 68, action: { [weak self] in self?.showModels(session) }))
         }
         pickerPage(session, buttons: buttons)

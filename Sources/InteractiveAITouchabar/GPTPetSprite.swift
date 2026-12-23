@@ -57,7 +57,7 @@ final class GPTPetSprite {
         for (row, count) in counts.enumerated() {
             var images: [NSImage] = []
             for column in 0..<count {
-                let rect = CGRect(x: column * 48, y: row * 52, width: 48, height: 52)
+                let rect = CGRect(x: CGFloat(column * 48), y: CGFloat(row * 52), width: 48, height: 52)
                 guard let frame = sheet.cropping(to: rect) else { return nil }
                 images.append(NSImage(cgImage: frame, size: NSSize(width: 24, height: 26)))
             }

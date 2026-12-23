@@ -341,7 +341,7 @@ struct SessionLedger: Codable {
             && event.requestID != nil && event.requestID != old?.requestID && old?.requestID != nil
         let samePhase = old?.phase == phase && !newRequest
         let resolvedEffort = event.effort ?? ((event.effortObserved || modelChanged) ? nil : old?.effort)
-        sessions[event.key] = Session(
+        var nextSession = Session(
             id: event.key, harness: event.harness, phase: phase,
             phaseSince: samePhase ? old?.phaseSince ?? event.time : event.time,
             updated: event.time,
@@ -353,10 +353,11 @@ struct SessionLedger: Codable {
             requestID: phase == .waiting ? event.requestID ?? (samePhase ? old?.requestID : nil) : nil,
             alertDismissed: phase == .waiting && samePhase ? old?.alertDismissed : nil,
             activity: phase == .working ? event.activity ?? (samePhase ? old?.activity : nil) : nil,
-            acknowledgedAt: phase == .done && samePhase ? old?.acknowledgedAt : nil,
-            resumedAt: event.resumed ? event.time : old?.resumedAt,
-            effort: resolvedEffort
+            acknowledgedAt: phase == .done && samePhase ? old?.acknowledgedAt : nil
         )
+        nextSession.resumedAt = event.resumed ? event.time : old?.resumedAt
+        nextSession.effort = resolvedEffort
+        sessions[event.key] = nextSession
     }
 
     mutating func prune(at time: Date) {
