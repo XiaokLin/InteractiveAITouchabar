@@ -153,7 +153,7 @@ struct SessionTests {
     }
 
     private func testDisplayModeCycle() {
-        precondition(TouchBarMode.activity.next == .usage)
+        precondition(TouchBarMode.activity.next == .minimal)
         precondition(TouchBarMode.usage.next == .minimal)
         precondition(TouchBarMode.minimal.next == .activity)
     }

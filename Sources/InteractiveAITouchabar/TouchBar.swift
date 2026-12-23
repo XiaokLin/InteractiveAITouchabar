@@ -174,6 +174,8 @@ private enum TouchBarBridge {
 final class TouchBar: NSObject {
     var onOpen: ((Session?) -> Void)?
     var onModeChange: ((TouchBarMode) -> Void)?
+    var onDashboard: (() -> Void)?
+    var onModel: ((Session) -> Void)?
     var onTestConfirmed: ((TouchBarRoute) -> Void)?
     var route: TouchBarRoute = .placementTray
     private var testRoute: TouchBarRoute?
@@ -230,6 +232,8 @@ final class TouchBar: NSObject {
         modeItem.view = modeButton
         details.onOpen = { [weak self] session in self?.onOpen?(session) }
         details.onInspectionChanged = { [weak self] in self?.updateModeButton() }
+        details.onDashboard = { [weak self] in self?.onDashboard?() }
+        details.onModel = { [weak self] session in self?.onModel?(session) }
         bar.templateItems = [detailsItem, modeItem, openItem]
         bar.defaultItemIdentifiers = [detailsID, modeID, openID]
         bar.principalItemIdentifier = detailsID
@@ -396,7 +400,7 @@ final class TouchBar: NSObject {
     }
 
     private func updateModeButton() {
-        modeButton.title = details.inspectedID == nil ? details.mode.title : "Back"
+        modeButton.title = details.inspectedID == nil ? (details.mode == .minimal ? "Full" : "Minimal") : "Back"
     }
 
     @objc private func cycleMode() {
@@ -421,6 +425,9 @@ private final class TouchBarMascot {
     private var phaseSince: Date?
     private var activity: AgentActivity?
     private var animationStart = CACurrentMediaTime()
+    private var waveStart: Double?
+
+    func react() { waveStart = CACurrentMediaTime() }
 
     @discardableResult
     func update(session: Session?) -> Bool {
@@ -434,6 +441,7 @@ private final class TouchBarMascot {
         phaseSince = session?.phaseSince
         activity = session?.activity
         animationStart = CACurrentMediaTime()
+        waveStart = nil
         return true
     }
 
@@ -453,9 +461,17 @@ private final class TouchBarMascot {
         case .done: mood = .done
         default: mood = .idle
         }
-        let elapsed = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : CACurrentMediaTime() - animationStart
+        let now = CACurrentMediaTime()
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let elapsed = reduceMotion ? 0 : now - animationStart
+        let waveElapsed = waveStart.map { now - $0 }
+        let waving = (waveElapsed ?? .infinity) < 0.7
+        if character == .codex, GPTPetSprite.enabled, let pet = GPTPetSprite.shared,
+           pet.draw(mood: mood, elapsed: reduceMotion ? 0 : (waving ? (waveElapsed ?? 0) : elapsed), waving: waving, in: bounds) {
+            return true
+        }
         let scene = Scene(skin: character == .claude ? .claude : .codex,
-                          mood: mood, t: elapsed, title: "", subtitle: "")
+                          mood: waving ? .done : mood, t: waving && !reduceMotion ? (waveElapsed ?? 0) : elapsed, title: "", subtitle: "")
         graphics.saveGState()
         graphics.translateBy(x: bounds.minX, y: bounds.maxY)
         graphics.scaleBy(x: 1, y: -1)
@@ -465,16 +481,11 @@ private final class TouchBarMascot {
     }
 }
 
-// Direct-touch session chips have separate tap and hold actions. The same
-// session rows are available in the menu for keyboard/accessibility fallback.
-private final class BarSessionButton: NSView, NSGestureRecognizerDelegate {
-    var session: Session? { didSet {
-        setAccessibilityLabel(session.map { $0.title + ", " + $0.harness.name + ", " + $0.phaseLabel } ?? "Session")
-        needsDisplay = true
-    } }
-    var primary = false
-    var onOpen: ((Session) -> Void)?
-    var onInspect: ((Session) -> Void)?
+// Transparent, separately accessible direct-touch regions over the shared drawing.
+private final class BarActionRegion: NSView, NSGestureRecognizerDelegate {
+    var onTap: (() -> Void)?
+    var onHold: (() -> Void)?
+    var onDoubleTap: (() -> Void)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -492,33 +503,29 @@ private final class BarSessionButton: NSView, NSGestureRecognizerDelegate {
 
     required init?(coder: NSCoder) { nil }
 
-    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
-                           shouldRequireFailureOf otherGestureRecognizer: NSGestureRecognizer) -> Bool {
-        otherGestureRecognizer is NSPressGestureRecognizer
+    func enableDoubleTap() {
+        let double = NSClickGestureRecognizer(target: self, action: #selector(doubleTapped))
+        double.numberOfClicksRequired = 2
+        double.allowedTouchTypes = .direct
+        addGestureRecognizer(double)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let session else { return }
-        let tint = sessionColor(session)
-        tint.withAlphaComponent(0.14).setFill()
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 5, yRadius: 5).fill()
-        let mark = ModelMark(session: session)
-        ModelLogo.image(for: mark)?.draw(in: NSRect(x: 5, y: 8, width: 14, height: 14))
-        let status = session.acknowledgedAt == nil ? session.phase.indicator : "·"
-        let label = primary ? session.phaseLabel : session.harness.name
-        drawText(status + " " + label, at: NSRect(x: 23, y: 15, width: bounds.width - 26, height: 13),
-                 size: 9, color: tint, bold: true)
-        drawText(session.title, at: NSRect(x: 23, y: 3, width: bounds.width - 26, height: 12), size: 9)
+    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
+                           shouldRequireFailureOf otherGestureRecognizer: NSGestureRecognizer) -> Bool {
+        if otherGestureRecognizer is NSPressGestureRecognizer { return true }
+        return (otherGestureRecognizer as? NSClickGestureRecognizer)?.numberOfClicksRequired == 2
     }
 
     override func accessibilityPerformPress() -> Bool {
-        tapped()
-        return session != nil
+        guard let onTap else { return false }
+        onTap()
+        return true
     }
 
-    @objc private func tapped() { if let session { onOpen?(session) } }
+    @objc private func tapped() { onTap?() }
+    @objc private func doubleTapped() { onDoubleTap?() }
     @objc private func held(_ gesture: NSPressGestureRecognizer) {
-        if gesture.state == .began, let session { onInspect?(session) }
+        if gesture.state == .began { onHold?() }
     }
 }
 
@@ -537,184 +544,154 @@ private final class TouchBarDetails: NSView {
     private(set) var mode = TouchBarMode.activity
     private(set) var inspectedID: String?
     var inspectedSession: Session? { sessions.first { $0.id == inspectedID } }
-    var showsMascot: Bool { mode != .usage || inspectedID != nil }
-    var primary = false
+    var showsMascot: Bool { focus != nil || inspectedSession != nil }
     var onOpen: ((Session) -> Void)?
     var onInspectionChanged: (() -> Void)?
+    var onDashboard: (() -> Void)?
+    var onModel: ((Session) -> Void)?
     private var focus: Session?
     private var sessions: [Session] = []
     private var quotas: [String: ProviderQuota] = [:]
     private var demo = false
-    private var page = 0
     private var quotaWarning = 10
     private let mascot: TouchBarMascot
     private let inspectionMascot = TouchBarMascot()
-    private let buttons = (0..<3).map { _ in BarSessionButton(frame: .zero) }
-    private lazy var more = NSButton(title: "›", target: self, action: #selector(nextPage))
+    private let logoRegion = BarActionRegion(frame: .zero)
+    private let mascotRegion = BarActionRegion(frame: .zero)
+    private let modelRegion = BarActionRegion(frame: .zero)
+    private let statsRegion = BarActionRegion(frame: .zero)
 
     init(mascot: TouchBarMascot) {
         self.mascot = mascot
         super.init(frame: NSRect(x: 0, y: 0, width: 520, height: 30))
         widthAnchor.constraint(equalToConstant: 520).isActive = true
-        buttons[0].primary = true
-        for button in buttons {
-            button.onOpen = { [weak self] session in self?.onOpen?(session) }
-            button.onInspect = { [weak self] session in self?.inspect(session) }
-            addSubview(button)
+        for region in [logoRegion, mascotRegion, modelRegion, statsRegion] { addSubview(region) }
+        logoRegion.onTap = { [weak self] in self?.toggleInspection() }
+        logoRegion.onHold = { [weak self] in self?.onDashboard?() }
+        mascotRegion.onTap = { [weak self] in
+            guard let self, let session = selected else { return }
+            activeMascot.react()
+            needsDisplay = true
+            onOpen?(session)
         }
-        more.setAccessibilityLabel("More sessions")
-        addSubview(more)
-        layoutButtons()
+        mascotRegion.onHold = { [weak self] in self?.toggleInspection() }
+        mascotRegion.onDoubleTap = { [weak self] in
+            guard let self else { return }
+            activeMascot.react()
+            needsDisplay = true
+        }
+        mascotRegion.enableDoubleTap()
+        modelRegion.onTap = { [weak self] in
+            guard let self, let session = selected else { return }
+            onModel?(session)
+        }
+        modelRegion.onHold = modelRegion.onTap
+        statsRegion.onTap = { [weak self] in self?.toggleInspection() }
+        statsRegion.onHold = { [weak self] in self?.onDashboard?() }
+        layoutRegions()
     }
 
     required init?(coder: NSCoder) { nil }
     override var intrinsicContentSize: NSSize { NSSize(width: 520, height: 30) }
+    private var selected: Session? { inspectedSession ?? focus }
+    private var activeMascot: TouchBarMascot { inspectedSession == nil ? mascot : inspectionMascot }
+    private var minimal: Bool { mode == .minimal && inspectedID == nil }
 
     func update(focus: Session?, sessions: [Session], quotas: [String: ProviderQuota], mode: TouchBarMode,
                 quotaWarning: Int, demo: Bool) {
         let focusChanged = self.focus?.id != focus?.id
         let modeChanged = self.mode != mode || self.demo != demo
         self.focus = focus
-        self.sessions = sessions.sorted(by: SessionLedger.ordered)
+        self.sessions = sessions
         self.quotas = quotas
         self.quotaWarning = quotaWarning
         self.demo = demo
         self.mode = mode
-        if modeChanged || (focusChanged && focus?.needsAttention == true) || (inspectedID != nil && inspectedSession == nil) {
-            inspectedID = nil
-            page = 0
-        }
-        if focusChanged { page = 0 }
+        if modeChanged || focusChanged || (inspectedID != nil && inspectedSession == nil) { inspectedID = nil }
         if let inspectedSession { inspectionMascot.update(session: inspectedSession) }
-        layoutButtons()
+        layoutRegions()
     }
 
     func clearInspection() {
         inspectedID = nil
-        layoutButtons()
+        layoutRegions()
         onInspectionChanged?()
-        needsDisplay = true
     }
 
-    private func inspect(_ session: Session) {
-        inspectedID = session.id
-        inspectionMascot.update(session: session)
-        layoutButtons()
+    private func toggleInspection() {
+        if inspectedID != nil { clearInspection(); return }
+        guard let focus else { return }
+        inspectedID = focus.id
+        inspectionMascot.update(session: focus)
+        layoutRegions()
         onInspectionChanged?()
-        needsDisplay = true
     }
 
-    private var others: [Session] { sessions.filter { $0.id != focus?.id } }
-    private var pageCount: Int { max(1, (others.count + 1) / 2) }
-
-    @objc private func nextPage() {
-        page = (page + 1) % pageCount
-        layoutButtons()
-    }
-
-    private func layoutButtons() {
-        let activityVisible = mode == .activity && inspectedID == nil
-        page = min(page, pageCount - 1)
-        let otherPage = Array(others.dropFirst(page * 2).prefix(2))
-        let displayed: [Session?] = [focus, otherPage.first, otherPage.dropFirst().first]
-        let frames = [NSRect(x: 61, y: 1, width: 159, height: 28),
-                      NSRect(x: 224, y: 1, width: 124, height: 28),
-                      NSRect(x: 352, y: 1, width: 124, height: 28)]
-        for i in buttons.indices {
-            buttons[i].frame = frames[i]
-            buttons[i].session = displayed[i]
-            buttons[i].isHidden = !activityVisible || displayed[i] == nil
-        }
-        more.frame = NSRect(x: 480, y: 1, width: 40, height: 28)
-        more.isHidden = !activityVisible || pageCount <= 1
-        more.title = "\(page + 1)/\(pageCount)"
+    private func layoutRegions() {
+        logoRegion.frame = NSRect(x: minimal ? 275 : 0, y: 0, width: 36, height: 30)
+        mascotRegion.frame = NSRect(x: minimal ? 175 : 36, y: 0, width: minimal ? 100 : 58, height: 30)
+        modelRegion.frame = NSRect(x: 96, y: 0, width: 166, height: 30)
+        statsRegion.frame = NSRect(x: 265, y: 0, width: 255, height: 30)
+        for region in [logoRegion, mascotRegion, modelRegion, statsRegion] { region.isHidden = selected == nil }
+        modelRegion.isHidden = selected == nil || minimal
+        statsRegion.isHidden = selected == nil || minimal
+        logoRegion.setAccessibilityLabel("Agent details, " + (selected?.harness.name ?? "AI"))
+        mascotRegion.setAccessibilityLabel("Mascot, open session")
+        modelRegion.setAccessibilityLabel("Change model, " + (selected?.modelName ?? "Unknown"))
+        statsRegion.setAccessibilityLabel("Context and plan usage")
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if let inspectedSession {
-            inspectionMascot.update(session: inspectedSession)
-            drawInspection(inspectedSession)
+        guard let session = selected else {
+            drawText("Waiting for Codex or Claude Code", at: NSRect(x: 8, y: 7, width: 500, height: 16), size: 12)
             return
         }
-        switch mode {
-        case .activity:
-            if let focus {
-                _ = mascot.draw(in: NSRect(x: 0, y: 0, width: 59, height: 30), compact: false)
-                if others.count < 2 {
-                    let x: CGFloat = others.isEmpty ? 230 : 356
-                    column(x: x, width: 519 - x,
-                           title: focus.usage?.context?.remainingLabel ?? focus.modelName,
-                           detail: focus.modelName + " · " + compactDuration(focus.elapsed(at: Date())))
-                }
-            } else {
-                drawText("Waiting for Codex or Claude Code", at: NSRect(x: 8, y: 7, width: 500, height: 16), size: 12)
-            }
-        case .minimal:
-            if let focus {
-                _ = mascot.draw(in: NSRect(x: 170, y: 0, width: 100, height: 30), compact: false)
-                ModelLogo.image(for: ModelMark(session: focus))?.draw(in: NSRect(x: 284, y: 7, width: 16, height: 16))
-                if focus.needsAttention {
-                    drawText("Needs you", at: NSRect(x: 305, y: 7, width: 100, height: 16), size: 11, color: .systemOrange)
-                }
-            } else {
-                drawText("No active session", at: NSRect(x: 175, y: 7, width: 210, height: 16), size: 11)
-            }
-        case .usage:
-            for (index, harness) in Harness.allCases.enumerated() {
-                drawQuota(harness, x: CGFloat(index) * 260)
-            }
-        }
-        if demo {
-            drawText("DEMO", at: NSRect(x: 3, y: 1, width: 56, height: 10), size: 7, color: .systemYellow, bold: true)
-        }
-    }
-
-    private func drawQuota(_ harness: Harness, x: CGFloat) {
         let now = Date()
-        let quota = quotas[harness.rawValue]
-        let mark = ModelMark(harness.rawValue)
-        ModelLogo.image(for: mark)?.draw(in: NSRect(x: x + 3, y: 8, width: 14, height: 14))
-        let name = harness == .claude ? "Claude" : "Codex"
-        let stale = quota?.stale(at: now) == true
-        let attention = focus?.harness == harness && focus?.needsAttention == true
-        drawText(name + (attention ? " !" : stale ? " · stale" : ""), at: NSRect(x: x + 21, y: 16, width: 97, height: 12),
-                 size: 9, color: stale || attention ? .systemOrange : .white, bold: true)
-        guard let quota else {
-            drawText("Awaiting report", at: NSRect(x: x + 21, y: 3, width: 225, height: 12), size: 10, color: .lightGray)
+        if inspectedSession != nil { inspectionMascot.update(session: session) }
+        let logoX: CGFloat = minimal ? 284 : 9
+        let mark = ModelMark(session: session)
+        ModelLogo.image(for: mark)?.draw(in: NSRect(x: logoX, y: 7, width: 17, height: 17))
+        if session.needsAttention {
+            drawText("!", at: NSRect(x: logoX + 17, y: 7, width: 9, height: 16), size: 10, color: .systemOrange, bold: true)
+        }
+        _ = activeMascot.draw(in: mascotRegion.frame, compact: true)
+        if minimal {
+            drawText(session.phaseLabel, at: NSRect(x: 315, y: 7, width: 170, height: 16), size: 11, color: sessionColor(session))
             return
         }
-        let limits = Array(quota.sortedLimits().prefix(2))
-        for (i, limit) in limits.enumerated() {
-            let expired = limit.resetsAt.map { $0 <= now } ?? false
-            let offset = x + 120 + CGFloat(i) * 69
-            let title = limit.label.replacingOccurrences(of: " limit", with: "")
-            drawText(title + " " + (expired ? "—" : String(limit.remainingPercent) + "%"),
-                     at: NSRect(x: offset, y: 16, width: 68, height: 12), size: 9,
-                     color: expired || stale ? .lightGray : limit.remainingPercent <= quotaWarning ? .systemOrange : .white, bold: true)
-            drawText(expired ? "Refresh" : (limit.resetsAt.map { compactDuration($0.timeIntervalSince(now)) } ?? "No reset"),
-                     at: NSRect(x: offset, y: 3, width: 68, height: 12), size: 9, color: .lightGray)
-        }
-        drawText(quota.freshness(at: now), at: NSRect(x: x + 21, y: 3, width: 97, height: 12), size: 8, color: .lightGray)
-    }
-
-    private func drawInspection(_ session: Session) {
-        let now = Date()
-        _ = inspectionMascot.draw(in: NSRect(x: 1, y: 0, width: 58, height: 30), compact: true)
+        // The four regions share a single focused session. Keep the model
+        // identifier separate from the provider mark and from usage figures.
+        column(x: 99, width: 160, title: session.modelName + " ›",
+               detail: (demo ? "DEMO · " : "") + session.phaseLabel + " · " + compactDuration(session.elapsed(at: now)),
+               detailColor: sessionColor(session))
         let context = session.usage?.context
-        let quota = quotas[session.harness.rawValue]?.sortedLimits().first
-        column(x: 61, width: 152, title: session.modelName, detail: session.phaseLabel + " · " + session.title)
-        column(x: 215, width: 112, title: context?.remainingLabel ?? "Context", detail: context?.display ?? "Unavailable")
-        let expired = quota?.resetsAt.map { $0 <= now } ?? false
-        let freshness = quotas[session.harness.rawValue]?.stale(at: now) == true
-        column(x: 330, width: 100, title: quota.map { $0.label + " " + (expired ? "—" : $0.remaining) } ?? "Plan limits",
-               detail: expired ? "Awaiting refresh" : freshness ? "Stale report" : quota?.resetDescription(at: now) ?? "Unavailable")
-        column(x: 432, width: 86, title: compactDuration(session.elapsed(at: now)), detail: session.needsAttention ? "Needs you" : "Session time")
+        let contextValue = inspectedID == nil ? context?.remainingLabel : context?.display
+        column(x: 267, width: 85, title: contextValue ?? "Context —", detail: "Context")
+        let quota = quotas[session.harness.rawValue]
+        let limits = Array((quota?.sortedLimits() ?? []).prefix(2))
+        for index in 0..<2 {
+            let x: CGFloat = 355 + CGFloat(index) * 81
+            guard limits.indices.contains(index) else {
+                column(x: x, width: 79, title: "—", detail: index == 0 ? "Plan usage" : "")
+                continue
+            }
+            let limit = limits[index]
+            let expired = limit.resetsAt.map { $0 <= now } ?? false
+            let stale = quota?.stale(at: now) ?? true
+            let color: NSColor = expired || stale ? .lightGray : limit.remainingPercent <= quotaWarning ? .systemRed
+                : limit.remainingPercent <= 30 ? .systemOrange : .systemGreen
+            let label = limit.label.replacingOccurrences(of: " limit", with: "")
+            let amount = expired ? "—" : "\(limit.remainingPercent)%"
+            let reset = expired ? "Refresh" : stale ? "Stale" : limit.resetsAt.map { compactDuration($0.timeIntervalSince(now)) } ?? "No reset"
+            column(x: x, width: 79, title: label + " " + amount, detail: reset, titleColor: color)
+        }
     }
 
-    private func column(x: CGFloat, width: CGFloat, title: String, detail: String) {
-        drawText(title, at: NSRect(x: x, y: 15, width: width, height: 13), size: 10, bold: true)
-        drawText(detail, at: NSRect(x: x, y: 2, width: width, height: 13), size: 9, color: .lightGray)
+    private func column(x: CGFloat, width: CGFloat, title: String, detail: String,
+                        titleColor: NSColor = .white, detailColor: NSColor = .lightGray) {
+        drawText(title, at: NSRect(x: x, y: 15, width: width, height: 13), size: 10, color: titleColor, bold: true)
+        drawText(detail, at: NSRect(x: x, y: 2, width: width, height: 13), size: 9, color: detailColor)
     }
 }
 

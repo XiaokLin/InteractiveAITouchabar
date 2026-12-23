@@ -74,11 +74,11 @@ enum AgentActivity: String, Codable, Equatable {
 enum TouchBarMode: String, CaseIterable, Codable, Hashable {
     case activity, usage, minimal
 
-    var title: String { rawValue.capitalized }
+    var title: String { self == .minimal ? "Minimal" : "Activity + Usage" }
+    static var displayModes: [Self] { [.activity, .minimal] }
     var next: Self {
         switch self {
-        case .activity: .usage
-        case .usage: .minimal
+        case .activity, .usage: .minimal
         case .minimal: .activity
         }
     }

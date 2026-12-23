@@ -13,9 +13,19 @@ cd InteractiveAITouchabar
 open dist/InteractiveAITouchabar.app --args --demo
 ```
 
-On a detected Touch Bar Mac, the bar is enabled by default for new installs; existing preferences are retained. Click **Show** in the menu bar panel to explicitly request the expanded bar, even without a running agent. The **Touch Bar** toggle disables the integration and restores the normal system bar. The demo cycles through editing, terminal work, a Codex approval overriding the Claude pin, thinking, reading, completed and failed states; extra sample sessions exercise paging. The characters blink or walk when idle, hammer while editing, type during commands, read during searches, shrug for attention and celebrate completion. Reduced Motion is respected. These are sample sessions, not real usage.
+On a detected Touch Bar Mac, the bar is enabled by default for new installs; existing preferences are retained. Click **Show** in the menu bar panel to explicitly request the expanded bar, even without a running agent. The **Touch Bar** toggle disables the integration and restores the normal system bar. The demo cycles through editing, terminal work, a Codex approval overriding the Claude pin, thinking, reading, completed and failed states; extra sample sessions exercise focus selection. The characters blink or walk when idle, hammer while editing, type during commands, read during searches, shrug for attention and celebrate completion. Reduced Motion is respected. These are sample sessions, not real usage.
 
 Choose **Exit demo** to use live sessions. Keep the app bundle at a stable path, quit the previous version before rebuilding, and reopen it afterward. If the checkout is in a synced folder that adds unwanted bundle metadata, set `IAT_BUILD_DIR` to a local directory.
+
+## GPT-chan mascot (optional)
+
+Install [GPT-pet](https://github.com/weit0529/gpt-pet) once, then relaunch Interactive AI Touchbar:
+
+```sh
+./scripts/install-gpt-pet.sh
+```
+
+The installer downloads only the pinned upstream manifest, WebP sprite sheet and MIT license into this app's own Application Support folder, verifies all three Git blob hashes and never overwrites an existing pack. An already installed v2 GPT-pet in `~/.codex/pets/gpt-pet` (or `$CODEX_HOME/pets/gpt-pet`) is also recognized. The original Codex mascot remains the fallback; right-click the menu icon to toggle **Use GPT-chan**. Claude's mascot is unchanged. Credit: GPT-pet contributors, ZipZipPipe and 这个刀子真甜. Artwork is not redistributed in this repository.
 
 ## Stable installation (optional)
 
@@ -59,10 +69,11 @@ Hermes is no longer an integration. The app ignores former Hermes hook messages 
 
 - **Left-click** the menu bar icon to open the dashboard. **Right-click**, two-finger click, or Control-click it for the standard macOS menu with Show/Hide Touch Bar, presentation options, demo, launch at login and Quit.
 
-- **Activity** mode shows the focused mascot, its work category and up to two additional session buttons; tap the page button to see more. Session buttons distinguish active, attention-needed, completed and seen states. Hold any session button to inspect its model, context, shortest current plan window and elapsed time; **Back** returns to the previous mode.
-- **Usage** mode shows the latest reported Codex and Claude limits separately, even without a currently visible session. Each window keeps its own reset time. An expired window is marked as awaiting a new report instead of assuming replenishment. The menu panel provides all reported windows, progress bars, source freshness and configurable low-quota warning thresholds (visual alerts only).
-- **Minimal** mode shows the focused mascot and provider glyph with an attention cue, without statistics. The mode control cycles Activity → Usage → Minimal; the selection is persisted.
-- Tap a session button or **Open** to return to its host. Exact local Codex desktop threads use the known thread link; terminals activate their host only, not a verified exact tab. Hold works without navigation. Use the menu-bar checkmark to mark a completed session as seen. A successful direct Codex thread open also marks it seen, and a new turn clears that marker.
+- **Activity + Usage** shows only the focused agent, with its mascot, actual model, phase, elapsed time, context remaining and up to two reported quota windows. Green is healthy, amber is at or below 30%, red is at or below your low-quota threshold; stale or expired data is gray and never assumed replenished. **Minimal** hides the statistics.
+- **Logo / statistics:** tap for the focused session's detail view, hold for the menu bar dashboard. Back restores the previous display.
+- **Mascot:** tap to return to the session, hold for details, double-tap GPT-chan to wave. The pet follows thinking, working, waiting, completion and error states.
+- **Model:** tap the model text to open the model selection panel. For terminal sessions copy `/model` and open the host; paste into the correct ready agent session to use its actual picker. Claude also offers alias shortcuts. For a desktop session open its native model picker. The app does not inject keystrokes, rewrite defaults, or claim a model change before receiving an actual event. Exact terminal-tab navigation is not guaranteed.
+- Other sessions are still available in the menu bar dashboard. The focused session's provider limits appear there; the other provider's last report is retained locally.
 - The focused session follows the oldest pending request, then a pin, then the most recently working session, then the most recent unacknowledged session. Seen completed sessions move behind active/pending sessions; explicit pins still work.
 - Approval and question alerts never approve or reject the request. Resolve it in the agent. Local pause only suppresses alerts; stale waits stop overriding a pin after 30 min. Tool start events and unrelated identifiable completions cannot clear a pending request.
 - **Show during new activity** is optional. The menu bar remains usable when the Touch Bar bridge is unavailable.
@@ -98,6 +109,6 @@ Terminal sessions, local Codex desktop threads and local sessions in the Claude 
 - Only local session metadata is stored (project folder basename, model, phase, coarse activity category, timestamps, session ID, host app, usage counters, provider quota observations and the latest event/prompt timestamps). No prompt text or API credentials are stored or transmitted. Claude's fallback inspects a bounded local transcript tail for the model ID; Codex reads a bounded local rollout tail for usage records.
 - The app writes to `~/Library/Application Support/InteractiveAITouchabar`; the setup helper edits the two agent user hook configuration files only after confirmation.
 
-Run `./scripts/test.sh` on macOS for hook installer and Swift session tests. Use `dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar status` to inspect local session metadata. Test startup, demo while no agent is running, switch all three modes, tap/hold each session, page additional sessions, toggle off/on, menu retry, sleep/wake, approval handoff and Reduced Motion on a physical Touch Bar Mac before relying on the bridge.
+Run `./scripts/test.sh` on macOS for hook installer and Swift session tests. Use `dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar status` to inspect local session metadata. Test startup, demo while no agent is running, switch both modes, tap/hold the logo, mascot, model and usage, double-tap GPT-chan, toggle off/on, menu retry, sleep/wake, approval handoff and Reduced Motion on a physical Touch Bar Mac before relying on the bridge.
 
 The Touch Bar bridge and animated characters adapt the MIT-licensed [touchbar-claude](https://github.com/nokzon/touchbar-claude) by Janelle Tan. See [NOTICE](NOTICE) for attribution.

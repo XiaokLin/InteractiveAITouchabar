@@ -127,6 +127,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showPopover()
         }
         touchBar.onModeChange = { [weak self] mode in self?.state.setMode(mode) }
+        touchBar.onDashboard = { [weak self] in
+            self?.state.modelSelectionID = nil
+            self?.showPopover()
+        }
+        touchBar.onModel = { [weak self] session in
+            guard let self else { return }
+            state.modelSelectionID = session.id
+            showPopover()
+        }
         state.onShowTouchBar = { [weak self] in
             guard let self else { return false }
             foregroundProbe?.close()
@@ -207,6 +216,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         presentation.submenu = methods
         menu.addItem(presentation)
         add("Check Physical Touch Bar…", #selector(showForegroundCheck))
+        let pet = add(GPTPetSprite.shared == nil ? "GPT-chan (not installed)" : "Use GPT-chan", #selector(toggleGPTPet))
+        pet.state = GPTPetSprite.enabled && GPTPetSprite.shared != nil ? .on : .off
+        pet.isEnabled = GPTPetSprite.shared != nil
         menu.addItem(.separator())
         add(state.demo ? "Exit Demo" : "Try Demo", #selector(toggleDemoFromMenu))
         let login = add("Launch at Login", #selector(toggleLoginFromMenu))
@@ -232,6 +244,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
               let route = TouchBarRoute(rawValue: raw) else { return }
         state.setTouchBarRoute(route)
         state.requestTouchBar()
+    }
+    @objc private func toggleGPTPet() {
+        GPTPetSprite.enabled.toggle()
+        touchBar.tick()
     }
     @objc private func toggleDemoFromMenu() { state.toggleDemo() }
     @objc private func toggleLoginFromMenu() { state.toggleLogin() }
@@ -277,6 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func hidePanel() {
         panel?.orderOut(nil)
+        state.modelSelectionID = nil
     }
 
     private func showPopover() {
@@ -392,7 +409,8 @@ final class AppState: ObservableObject {
     @Published private(set) var quotas: [String: ProviderQuota] = [:]
     @Published private(set) var refreshingQuotas = false
     @Published private(set) var quotaMessage: String?
-    @Published private(set) var mode = TouchBarMode(rawValue: UserDefaults.standard.string(forKey: "touchBarMode") ?? "") ?? .activity
+    @Published private(set) var mode: TouchBarMode = UserDefaults.standard.string(forKey: "touchBarMode") == TouchBarMode.minimal.rawValue ? .minimal : .activity
+    @Published var modelSelectionID: String?
     @Published private(set) var quotaWarning = UserDefaults.standard.object(forKey: "quotaWarning") as? Int ?? 10
     @Published private(set) var loginStatus = SMAppService.mainApp.status
     private var cachedLedger = SessionLedger()
@@ -733,10 +751,14 @@ final class AppState: ObservableObject {
 struct SessionPanel: View {
     @ObservedObject var state: AppState
     @State private var showConnections = false
+    @State private var copiedModelCommand: String?
 
     var body: some View {
         GeometryReader { geometry in
         VStack(alignment: .leading, spacing: 10) {
+            if let id = state.modelSelectionID {
+                modelSelection(id)
+            } else {
             header
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -771,7 +793,7 @@ struct SessionPanel: View {
             .clipped()
             Divider()
             Picker("Touch Bar view", selection: Binding(get: { state.mode }, set: state.setMode)) {
-                ForEach(TouchBarMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                ForEach(TouchBarMode.displayModes, id: \.self) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -828,11 +850,73 @@ struct SessionPanel: View {
                 Text(message).font(.caption2).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            }
         }
         .padding(14)
         .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
         .controlSize(.small)
         }
+    }
+
+    private func modelSelection(_ id: String) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Button("‹ Back") { state.modelSelectionID = nil; copiedModelCommand = nil }
+                Spacer()
+                Text("Change model").font(.headline)
+            }
+            if let session = state.sessions.first(where: { $0.id == id }) {
+                Text(session.title).font(.headline)
+                Text("Current: " + session.modelName).foregroundStyle(.secondary)
+                if state.demo {
+                    Text("Demo only — real models are changed from connected sessions.").foregroundStyle(.secondary)
+                } else {
+                    Text("The agent's own picker shows the models available to your account. Changes appear here after the next reported model event.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    if case .codexThread? = session.destination {
+                        Text("Open the Codex thread, then choose a model in its composer.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if session.destination == .application("com.anthropic.claudefordesktop") {
+                        Text("Open Claude Code and choose a model using its native picker.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("When the agent is ready, paste /model into the correct terminal session and press Return. Opening a terminal cannot identify an exact tab.")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Copy /model command") { copyModelCommand("/model") }
+                        if session.harness == .claude {
+                            Text("Claude shortcuts (availability varies; may also change the default for future sessions).")
+                                .font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                ForEach(["opus", "sonnet", "haiku"], id: \.self) { alias in
+                                    Button("Copy " + alias.capitalized) {
+                                        copyModelCommand("/model " + alias)
+                                    }
+                                }
+                            }
+                        } else {
+                            Text("Codex shortcuts (available models depend on your account).").font(.caption).foregroundStyle(.secondary)
+                            ForEach(["gpt-6.3-astra", "gpt-6.2-sol"], id: \.self) { model in
+                                Button("Copy /model " + model) { copyModelCommand("/model " + model) }
+                            }
+                        }
+                        if let command = copiedModelCommand {
+                            Text("Copied: " + command).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Button(session.destination?.label ?? "Host unavailable") { _ = state.open(session) }
+                        .disabled(session.destination == nil)
+                    if let message = state.message { Text(message).font(.caption).foregroundStyle(.secondary) }
+                }
+            } else {
+                Text("The selected session is no longer available.").foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func copyModelCommand(_ command: String) {
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setString(command, forType: .string) { copiedModelCommand = command }
     }
 
     private var header: some View {
@@ -925,8 +1009,10 @@ struct SessionPanel: View {
             }
             TimelineView(.periodic(from: .now, by: 5)) { timeline in
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Harness.allCases, id: \.self) { harness in
+                    if let harness = state.focus?.harness {
                         quotaCard(harness, now: timeline.date)
+                    } else {
+                        Text("No active agent").foregroundStyle(.secondary)
                     }
                 }
             }
