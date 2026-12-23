@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import shlex
-import shutil
 import stat
 import tempfile
 
@@ -14,9 +13,6 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_APP = ROOT / "dist" / "InteractiveAITouchabar.app"
 EXECUTABLE = Path("Contents/MacOS/InteractiveAITouchabar")
-PLUGIN_NAME = "interactive-ai-touchabar"
-PLUGIN_MARKER = ".managed-by-interactive-ai-touchabar"
-PLUGIN_FILES = ("__init__.py", "plugin.yaml", "app-path")
 EVENTS = {
     "codex": {
         "SessionStart": None,
@@ -39,6 +35,7 @@ EVENTS = {
         "PostModelSwitch": None,
         "Stop": None,
         "StopFailure": None,
+        "Interrupt": None,
         "SessionEnd": None,
     },
 }
@@ -133,60 +130,87 @@ def configure_hooks(path, harness, binary, claude_statusline=False):
     print(f"{'Updated' if settings != prior_settings else 'Checked'} {path}")
 
 
-def configure_hermes(binary):
-    plugin = config_home("HERMES_HOME", ".hermes") / "plugins" / PLUGIN_NAME
-    marker = plugin / PLUGIN_MARKER
-    if plugin.exists() and (plugin.is_symlink() or not marker.is_file()):
-        raise ValueError(f"Another installation owns {plugin}.")
-    if binary is None:
-        if marker.is_file():
-            for filename in PLUGIN_FILES:
-                (plugin / filename).unlink(missing_ok=True)
-            marker.unlink()
-            compiled = plugin / "__pycache__"
-            if compiled.is_dir() and not compiled.is_symlink():
-                for cached in compiled.glob("__init__.cpython-*.pyc"):
-                    cached.unlink()
-                if not any(compiled.iterdir()):
-                    compiled.rmdir()
-            if not any(plugin.iterdir()):
-                plugin.rmdir()
-        return
-    plugin.mkdir(parents=True, exist_ok=True)
-    marker.touch()
-    for filename in ("__init__.py", "plugin.yaml"):
-        shutil.copyfile(ROOT / "integrations" / "hermes" / filename, plugin / filename)
-    (plugin / "app-path").write_text(str(binary), encoding="utf-8")
-    print(f"Installed {plugin}. Enable it with: hermes plugins enable {PLUGIN_NAME}")
+def settings_path(harness):
+    if harness == "codex":
+        return config_home("CODEX_HOME", ".codex") / "hooks.json"
+    return config_home("CLAUDE_CONFIG_DIR", ".claude") / "settings.json"
+
+
+def inspect_hooks(path, harness, binary):
+    """Read only. Configuration is not proof that an agent has actually run a hook."""
+    settings = json.loads(path.read_bytes()) if path.exists() else {}
+    if not isinstance(settings, dict) or not isinstance(settings.get("hooks", {}), dict):
+        raise ValueError(f"Expected a JSON object and a hooks object in {path}.")
+    events = settings.get("hooks", {})
+    expected = shlex.join([str(binary), "hook", harness])
+    correct, owned = 0, 0
+    for name, matcher in EVENTS[harness].items():
+        groups = events.get(name, [])
+        if not isinstance(groups, list):
+            raise ValueError(f"Expected a list at hooks.{name} in {path}.")
+        matches = []
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                continue
+            matches.extend((handler, group.get("matcher")) for handler in group["hooks"]
+                           if command_is_ours(handler, harness))
+        owned += len(matches)
+        if len(matches) == 1:
+            handler, actual_matcher = matches[0]
+            if (actual_matcher == matcher and handler.get("type") == "command"
+                    and shlex.split(handler["command"]) == shlex.split(expected)):
+                correct += 1
+    statusline = "unused"
+    if harness == "claude" and "statusLine" in settings:
+        line = settings["statusLine"]
+        if command_is_ours(line, "claude-statusline"):
+            statusline = ("managed" if shlex.split(line["command"]) ==
+                          [str(binary), "hook", "claude-statusline"] else "repair")
+        else:
+            statusline = "custom"
+    if correct == len(EVENTS[harness]) and statusline != "repair":
+        state = "configured"
+    elif owned or statusline in ("managed", "repair"):
+        state = "repair"
+    else:
+        state = "disconnected"
+    return {"state": state, "hooks": correct, "expected": len(EVENTS[harness]),
+            "statusline": statusline, "path": str(path)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("install", "uninstall"))
-    parser.add_argument("harness", choices=("codex", "claude", "hermes", "all"))
+    parser.add_argument("operation", choices=("install", "uninstall", "status"))
+    parser.add_argument("harness", choices=("codex", "claude", "all"))
     parser.add_argument("--app", type=Path, default=DEFAULT_APP, help="path to the built .app bundle")
     parser.add_argument("--claude-statusline", action="store_true", help="report Claude’s live model through an unused status line")
     args = parser.parse_args()
     if args.claude_statusline and (args.operation != "install" or args.harness not in {"claude", "all"}):
         parser.error("--claude-statusline applies to installing claude or all.")
     app = args.app.expanduser().resolve()
-    binary = app / EXECUTABLE if args.operation == "install" else None
-    if binary is not None and (app.name != DEFAULT_APP.name or not os.access(binary, os.X_OK)):
+    binary = app / EXECUTABLE
+    if args.operation == "install" and (app.name != DEFAULT_APP.name or not os.access(binary, os.X_OK)):
         parser.error(f"Build {DEFAULT_APP.name} first, or pass its location with --app.")
-    harnesses = ("codex", "claude", "hermes") if args.harness == "all" else (args.harness,)
+    harnesses = ("codex", "claude") if args.harness == "all" else (args.harness,)
+    results, errors = {}, []
     for harness in harnesses:
+        path = settings_path(harness)
         try:
-            if harness == "hermes":
-                configure_hermes(binary)
-            elif harness == "codex":
-                configure_hooks(config_home("CODEX_HOME", ".codex") / "hooks.json", harness, binary)
+            if args.operation == "status":
+                results[harness] = inspect_hooks(path, harness, binary)
             else:
-                configure_hooks(
-                    config_home("CLAUDE_CONFIG_DIR", ".claude") / "settings.json",
-                    harness, binary, args.claude_statusline,
-                )
+                configure_hooks(path, harness, binary if args.operation == "install" else None,
+                                args.claude_statusline)
         except (OSError, ValueError) as error:
-            parser.exit(1, f"{harness}: {error}\n")
+            # One broken config should not prevent setting up the other agent.
+            if args.operation == "status":
+                results[harness] = {"state": "error", "error": str(error), "path": str(path)}
+            else:
+                errors.append(f"{harness}: {error}")
+    if args.operation == "status":
+        print(json.dumps(results))
+    if errors:
+        parser.exit(1, "\n".join(errors) + "\n")
 
 
 if __name__ == "__main__":

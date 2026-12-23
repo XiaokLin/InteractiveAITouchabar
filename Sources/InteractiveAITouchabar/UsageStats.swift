@@ -74,7 +74,7 @@ struct UsageStats: Codable, Equatable {
     }
 
     func activeLimits(at now: Date) -> [UsageLimit] {
-        (limits ?? []).filter { $0.resetsAt.map { $0 > now } ?? true }
+        (limits ?? []).filter { $0.resetsAt.map { $0 > now } ?? true }.sorted { $0.windowMinutes < $1.windowMinutes }
     }
 }
 
@@ -126,16 +126,6 @@ enum ReportedUsage {
         }
         return UsageStats(context: context, sessionTokens: tokenCount(total["total_tokens"]),
                           requestTokens: used, limits: limits)
-    }
-
-    static func hermes(_ fields: [String: Any]) -> UsageStats {
-        let usage = fields["usage"] as? [String: Any] ?? [:]
-        let reported = tokenCount(usage["prompt_tokens"])
-        let input = reported ?? tokenCount(fields["estimated_input_tokens"])
-        let capacity = tokenCount(fields["context_window"]).flatMap { $0 > 0 ? $0 : nil }
-        let context = input != nil || capacity != nil
-            ? ContextStats(used: input, capacity: capacity, estimated: reported == nil && input != nil) : nil
-        return UsageStats(context: context, requestTokens: tokenCount(usage["total_tokens"]))
     }
 
     private static func usageLimit(_ value: Any?, fallbackMinutes: Int? = nil, percentKey: String) -> UsageLimit? {

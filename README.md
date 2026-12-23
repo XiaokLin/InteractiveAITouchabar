@@ -1,12 +1,10 @@
 # InteractiveAITouchabar
 
-A macOS companion for Codex, Claude Code, and Hermes Agent. The menu bar shows the provider logo for the focused model. On the Touch Bar, Claude and OpenAI models also have animated mascots. Open it to see your sessions, pin one, or jump back to the thread or terminal. An optional Touch Bar button mirrors the focused session.
-
-A run waiting for approval takes priority. A pin determines what appears when no session is waiting. For example, Hermes running GPT-6.2 Astra displays the OpenAI logo, with GPT-6.2 Astra as the model and Hermes as the harness.
+A local macOS companion for **Codex and Claude Code**. The menu bar shows the focused agent's logo, precise reported model and sessions. An optional Touch Bar button has animated Claude and Codex mascots; tap to see context, plan usage and session time, or hold to return to the agent.
 
 ## Try it
 
-Requires macOS 13 or later and Swift 5.9 or later from Xcode or the Command Line Tools. The setup script uses Python 3.9 or later.
+Requires macOS 13 or later, Swift 5.9 or later from Xcode or the Command Line Tools, and Python 3.9+ for the guided setup helper.
 
 ```sh
 git clone https://github.com/XiaokLin/InteractiveAITouchabar.git
@@ -15,53 +13,64 @@ cd InteractiveAITouchabar
 open dist/InteractiveAITouchabar.app --args --demo
 ```
 
-Enable **Touch Bar** from the menu bar panel. The demo starts with the original Claude character hammering and then switches to the blue Codex character. **Next example** lets a Codex approval take priority. Real sessions use the reported model to select the character, including when Hermes runs Claude or GPT. The character blinks when idle, hammers while working, shrugs when it needs you, and celebrates when a run finishes.
+Enable **Touch Bar** from the menu bar panel if you have a physical Touch Bar. The demo cycles through Claude working, Codex working, and a Codex approval overriding the Claude pin. The characters blink when idle, hammer while working, shrug when an approval is pending, and celebrate when a run finishes. Reduced Motion is respected. These are sample sessions, not real usage.
 
-Tap the mascot to expand the Touch Bar and see the exact model, context used and remaining, elapsed time, and reported plan limits and resets. Hold the mascot or use **Open** to return to the agent. Enable **Expand Touch Bar during activity** in the gear menu to reveal the expanded bar when work or an approval begins. Choose **Exit demo** to show live sessions.
-
-If your checkout is in a synced folder that adds metadata to app bundles, set `IAT_BUILD_DIR` to a local directory and open the app from there. Pass that app path to the installer with `--app`.
+Choose **Exit demo** to use live sessions. Keep the app bundle at a stable path, quit the previous version before rebuilding, and reopen it afterward. If the checkout is in a synced folder that adds unwanted bundle metadata, set `IAT_BUILD_DIR` to a local directory.
 
 ## Connect your agents
 
-Exit the demo or open `dist/InteractiveAITouchabar.app` normally. Keep the app at a stable path. To connect all three terminal agents, run:
+1. Open the app normally. In the menu bar panel, select **Connections** (shown automatically if no sessions exist).
+2. Click **Connect…** for Codex or Claude Code. Review and confirm the user configuration change. Either agent can be configured independently.
+3. For Codex, review and trust the hooks using `/hooks` or **Settings → Hooks** in the desktop app. Restart existing agent processes. Use a current Claude Code release; model-switch and interrupt events require newer versions (Interrupt is available from 2.1.335).
+4. Click **Verify**, then send a new prompt in that agent. A fresh UserPromptSubmit event from the selected agent confirms setup; missing model or quota information does not fail verification.
+5. When verified, the panel distinguishes a connected idle agent from an unconfigured one. Use **Refresh**, **Repair…**, or **Disconnect…** to manage integrations individually.
+
+Claude usage metrics require the optional status line when the agent reports those fields. The setup helper only enables a previously unused status line or repairs its own. Existing custom status lines and unrelated hooks are preserved. On older agent releases without interrupt events, use the local pause-alert button if a cancelled request remains visible.
+
+### Manual setup and troubleshooting
+
+Run these from the checkout, or pass `--app /path/to/InteractiveAITouchabar.app` if you moved the built bundle.
 
 ```sh
-./scripts/hooks.py install all --claude-statusline
-hermes plugins enable interactive-ai-touchabar
+./scripts/hooks.py install codex
+./scripts/hooks.py install claude --claude-statusline
+./scripts/hooks.py status all
 ```
 
-Review Codex's hooks with `/hooks`, restart any open agent processes, and send a prompt in each. The existing app will need to be quit and reopened when upgrading the bundle. For Hermes, restart its local gateway if it was already running so it reloads the plugin.
+`status` only reads configuration; it does not prove the hooks have run. The in-app verification step checks live events. If an app moved or an expected hook is missing, repair it. Setup honors `CODEX_HOME` and `CLAUDE_CONFIG_DIR` in its launch environment; if you set these only inside your terminal, use the manual commands with the same environment.
 
-| Harness | Setup | Current behavior |
-| --- | --- | --- |
-| Codex | `./scripts/hooks.py install codex`, then review and trust the hooks with `/hooks` or **Settings → Hooks** in desktop | Reports model IDs, context and plan limit snapshots from local sessions when available. Local Codex desktop threads can be opened directly when their host is identified. |
-| Claude Code | `./scripts/hooks.py install claude`, then start a new session | Follows model changes on Claude Code 2.1.251+. The terminal status line provides context and subscription limits when available. The first completed reply can supply a missing model ID. |
-| Hermes Agent | `./scripts/hooks.py install hermes`, then `hermes plugins enable interactive-ai-touchabar` and restart the local gateway if running | Reports the serving model and last request usage through the API hooks, with context capacity when Hermes reports it. Estimates are marked with ≈. |
-
-For earlier model updates in interactive Claude Code, add `--claude-statusline` to the install command. This connects the model field when the status line is unused. Claude Code may hide some built-in footer hints when a custom status line is active. An existing custom status line is preserved.
-
-Setup honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, and `HERMES_HOME`. It preserves existing hooks and Claude's status line. Use `--app /path/to/InteractiveAITouchabar.app` if you moved the built bundle.
-
-To remove the integrations, disable the Hermes plugin if you enabled it, then run:
+The installer can run `install all` and `uninstall all` for both supported agents. A malformed configuration is not overwritten and does not prevent the other integration from being configured. To disconnect either agent, use the corresponding UI action or:
 
 ```sh
-hermes plugins disable interactive-ai-touchabar
-./scripts/hooks.py uninstall all
+./scripts/hooks.py uninstall codex
+./scripts/hooks.py uninstall claude
 ```
+
+### Upgrading from a version with Hermes
+
+Hermes is no longer an integration. The app ignores former Hermes hook messages and skips its old saved sessions and pins while retaining valid Codex and Claude session data. Existing third-party Hermes configuration is not modified by this upgrade. If you previously enabled the old plugin, disable it with `hermes plugins disable interactive-ai-touchabar` and restart its gateway. If desired, use the installer from your previous checkout to uninstall that version's managed Hermes plugin; do not remove unrelated files or plugins.
+
+## Daily workflow
+
+- The menu bar follows the oldest pending approval, then a pinned session, then the most recently working session, then the most recent session. Pin or unpin using the session row.
+- Tap the mascot for expanded details. Hold the mascot or use **Open** to return to the agent. Where possible, a local Codex desktop thread opens directly; terminal actions focus the detected host application, not necessarily an exact tab.
+- Approval alerts show the agent, project and available navigation destination. Opening the agent never approves or rejects a request. Interruption and subsequent lifecycle events clear the wait. Duplicate notices do not move a request to the back of the queue.
+- Pause an alert with the bell-slash button in the menu bar. This is local only and does not resolve the agent's request. After 30 minutes without resolution, a waiting alert stops overriding a pin; the waiting session remains visible as paused. A new identifiable request can reactivate the alert.
+- **Expand Touch Bar during activity** is optional. The menu bar remains usable when the Control Strip bridge is unavailable.
 
 ## Metrics and supported apps
 
-**Tokens left** means available space in the current context window. **Plan limits** show time-based subscription allowances as percentages and reset times. **Session time** is elapsed time tracked by the app. A dash or “Unavailable” means the harness did not report that value. Hermes may report request usage without a context capacity or account quota.
+**Tokens left** refers to reported space in the current context window; approximate counts are marked with ≈. The menu shows the reported plan windows separately, each with its own reset time. The expanded Touch Bar shows the shortest currently reported plan window. **Session time** is elapsed time tracked by the app. A dash or “Unavailable” means a value was not reported; there is no fabricated zero or reset time.
 
-Terminal sessions, local Codex desktop threads, and local sessions in the Claude desktop app’s **Code** tab can emit the required hooks. Regular ChatGPT and Claude chat windows lack these integrations.
+Terminal sessions, local Codex desktop threads and local sessions in the Claude desktop application's **Code** tab can emit the required hooks. Ordinary ChatGPT and Claude chat windows are not supported. Whether a metric is available depends on agent version, plan and the fields actually reported.
 
-## Prototype limits
+## Prototype limits and privacy
 
-- Terminal actions focus the detected host app. Exact tab navigation varies by terminal and is outside this first build.
-- The app shows the model reported by the harness. Provider-side fallbacks that the harness does not report can be invisible. Hermes approval alerts and remote gateways are outside this first build.
-- The optional Control Strip button depends on private macOS APIs and needs a physical Touch Bar Mac. The menu bar works independently.
-- Only local session metadata is stored, including the project folder name, model, phase, timestamps, session ID, host app, and usage counters when available. The app writes to `~/Library/Application Support/InteractiveAITouchabar` and never sends data over the network. When Claude Code completes a turn without reporting a model, the hook reads a bounded tail of the local transcript and keeps only the model ID. The Codex adapter reads usage records from a bounded tail of its local rollout.
+- Exact terminal-tab navigation and automatic permission decisions are deliberately out of scope. If a host application has closed, the app provides feedback and leaves the menu bar accessible.
+- The optional Control Strip button uses private macOS APIs and requires a Touch Bar Mac for physical verification. macOS changes may break this bridge; the menu bar works independently.
+- Only local session metadata is stored (project folder basename, model, phase, timestamps, session ID, host app, usage counters and the latest event/prompt timestamps). No prompt text or API credentials are stored or transmitted. Claude's fallback inspects a bounded local transcript tail for the model ID; Codex reads a bounded local rollout tail for usage records.
+- The app writes to `~/Library/Application Support/InteractiveAITouchabar`; the setup helper edits the two agent user hook configuration files only after confirmation.
 
-Run `./scripts/test.sh` to verify hook parsing, model changes, session priority, and the on-disk state format. Use `dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar status` to inspect the current metadata.
+Run `./scripts/test.sh` on macOS for hook installer and Swift session tests. Use `dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar status` to inspect local session metadata. Test tap, hold, approval handoff and Reduced Motion on a physical Touch Bar Mac before relying on the bridge.
 
-The Touch Bar bridge and animated Claude character use Janelle Tan’s MIT-licensed [touchbar-claude](https://github.com/nokzon/touchbar-claude). The Codex character uses the same animation engine with a blue terminal skin. See [NOTICE](NOTICE) for attribution.
+The Touch Bar bridge and animated characters adapt the MIT-licensed [touchbar-claude](https://github.com/nokzon/touchbar-claude) by Janelle Tan. See [NOTICE](NOTICE) for attribution.

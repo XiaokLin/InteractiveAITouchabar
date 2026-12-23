@@ -1,0 +1,15 @@
+name: macOS checks
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-and-test:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test hook setup and session state
+        run: ./scripts/test.sh
+      - name: Build and verify signed app bundle
+        run: ./scripts/build-app.sh
