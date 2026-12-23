@@ -83,14 +83,21 @@ private enum TouchBarBridge {
         let available = (placementSelectors + legacySelectors).filter {
             class_getClassMethod(NSTouchBar.self, NSSelectorFromString($0)) != nil
         }
-        return [
-            "macOS: " + ProcessInfo.processInfo.operatingSystemVersionString,
-            "Touch Bar hardware match: " + (hardwareDetected ? "yes" : "not detected"),
-            "DFR presence symbol: " + (presence != nil ? "available" : "unavailable"),
-            "Tray registration: " + (class_getClassMethod(NSTouchBarItem.self, NSSelectorFromString("addSystemTrayItem:")) != nil ? "available" : "unavailable"),
-            "Modal selectors: " + (available.isEmpty ? "none" : available.joined(separator: ", ")),
-            "Note: API availability cannot confirm what is physically shown."
-        ].joined(separator: "\n")
+        let osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString
+        let hardware: String = hardwareDetected ? "yes" : "not detected"
+        let dfrStatus: String = presence != nil ? "available" : "unavailable"
+        let traySelector = NSSelectorFromString("addSystemTrayItem:")
+        let hasTrayMethod = class_getClassMethod(NSTouchBarItem.self, traySelector) != nil
+        let trayStatus: String = hasTrayMethod ? "available" : "unavailable"
+        let modalStatus: String = available.isEmpty ? "none" : available.joined(separator: ", ")
+        var lines: [String] = []
+        lines.append("macOS: \(osVersion)")
+        lines.append("Touch Bar hardware match: \(hardware)")
+        lines.append("DFR presence symbol: \(dfrStatus)")
+        lines.append("Tray registration: \(trayStatus)")
+        lines.append("Modal selectors: \(modalStatus)")
+        lines.append("Note: API availability cannot confirm what is physically shown.")
+        return lines.joined(separator: "\n")
     }
 
     static func register(_ item: NSTouchBarItem) -> Bool {
