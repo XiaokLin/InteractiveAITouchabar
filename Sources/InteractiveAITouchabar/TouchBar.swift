@@ -27,8 +27,8 @@ enum ModelLogo {
 }
 
 // The global Touch Bar requires private AppKit/DFR APIs. The original bridge
-// adapts touchbar-claude (see NOTICE). Prefer the placement-aware modal API,
-// and fall back to the older selector where necessary.
+// adapts touchbar-claude (see NOTICE). macOS may expose multiple selectors
+// even when one route silently fails. Keep the routes independently testable.
 private enum TouchBarBridge {
     private static let framework = dlopen(
         "/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation", RTLD_NOW)
@@ -72,11 +72,14 @@ private enum TouchBarBridge {
         return true
     }
 
-    static var supported: Bool {
+    static var traySupported: Bool {
         presence != nil && class_getClassMethod(NSTouchBarItem.self, NSSelectorFromString("addSystemTrayItem:")) != nil
-            && (placementSelectors + legacySelectors).contains {
-                class_getClassMethod(NSTouchBar.self, NSSelectorFromString($0)) != nil
-            }
+    }
+
+    static var supported: Bool {
+        (placementSelectors + legacySelectors).contains {
+            class_getClassMethod(NSTouchBar.self, NSSelectorFromString($0)) != nil
+        }
     }
 
     static func diagnostics() -> String {
@@ -121,24 +124,34 @@ private enum TouchBarBridge {
         presence?(identifier.rawValue as CFString, enabled)
     }
 
+    // Direct requests deliberately pass a nil tray identifier and do not
+    // depend on DFR tray registration. Legacy and placement tray requests
+    // remain separately available for troubleshooting.
     @discardableResult
-    static func present(_ bar: NSTouchBar, anchor: NSTouchBarItem.Identifier) -> Bool {
-        for name in placementSelectors {
-            let selector = NSSelectorFromString(name)
-            guard let method = class_getClassMethod(NSTouchBar.self, selector) else { continue }
-            typealias Call = @convention(c) (AnyClass, Selector, NSTouchBar, Int64, NSString) -> Void
-            // Placement 0 occupies the app area, retaining system controls.
-            unsafeBitCast(method_getImplementation(method), to: Call.self)(
-                NSTouchBar.self, selector, bar, 0, anchor.rawValue as NSString)
-            return true
+    static func present(_ bar: NSTouchBar, route: TouchBarRoute,
+                        anchor: NSTouchBarItem.Identifier?) -> Bool {
+        if route != .direct && anchor == nil { return false }
+        let identifier: NSString? = route == .direct ? nil : anchor.map { $0.rawValue as NSString }
+        if route != .placementTray {
+            for name in legacySelectors {
+                let selector = NSSelectorFromString(name)
+                guard let method = class_getClassMethod(NSTouchBar.self, selector) else { continue }
+                typealias Call = @convention(c) (AnyClass, Selector, NSTouchBar, NSString?) -> Void
+                unsafeBitCast(method_getImplementation(method), to: Call.self)(
+                    NSTouchBar.self, selector, bar, identifier)
+                return true
+            }
         }
-        for name in legacySelectors {
-            let selector = NSSelectorFromString(name)
-            guard let method = class_getClassMethod(NSTouchBar.self, selector) else { continue }
-            typealias Call = @convention(c) (AnyClass, Selector, NSTouchBar, NSString) -> Void
-            unsafeBitCast(method_getImplementation(method), to: Call.self)(
-                NSTouchBar.self, selector, bar, anchor.rawValue as NSString)
-            return true
+        if route != .legacyTray {
+            for name in placementSelectors {
+                let selector = NSSelectorFromString(name)
+                guard let method = class_getClassMethod(NSTouchBar.self, selector) else { continue }
+                typealias Call = @convention(c) (AnyClass, Selector, NSTouchBar, Int64, NSString?) -> Void
+                // Placement 0 is the app-controls area.
+                unsafeBitCast(method_getImplementation(method), to: Call.self)(
+                    NSTouchBar.self, selector, bar, 0, identifier)
+                return true
+            }
         }
         return false
     }
@@ -159,7 +172,11 @@ private enum TouchBarBridge {
 final class TouchBar: NSObject {
     var onOpen: ((Session?) -> Void)?
     var onModeChange: ((TouchBarMode) -> Void)?
-    var onFallback: (() -> Void)?
+    var onTestConfirmed: ((TouchBarRoute) -> Void)?
+    var route: TouchBarRoute = .direct
+    private var testRoute: TouchBarRoute?
+    private var requestedBar: NSTouchBar?
+    private var pendingPresentation: DispatchWorkItem?
     static var hardwareDetected: Bool { TouchBarBridge.hardwareDetected }
     static func diagnostics() -> String { TouchBarBridge.diagnostics() }
 
@@ -179,6 +196,18 @@ final class TouchBar: NSObject {
     private var animationTimer: Timer?
     private var presenceTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private lazy var testBar: NSTouchBar = {
+        let bar = NSTouchBar()
+        let testID = NSTouchBarItem.Identifier("com.interactiveaitouchabar.physical-test")
+        let item = NSCustomTouchBarItem(identifier: testID)
+        // No custom drawing, session data, model logo or layout engine.
+        let button = NSButton(title: "AI Touch Bar test — tap me", target: self, action: #selector(confirmTest))
+        button.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        item.view = button
+        bar.templateItems = [item]
+        bar.defaultItemIdentifiers = [testID]
+        return bar
+    }()
     private lazy var expanded: NSTouchBar = {
         let bar = NSTouchBar()
         let detailsItem = NSCustomTouchBarItem(identifier: detailsID)
@@ -199,17 +228,16 @@ final class TouchBar: NSObject {
         guard enabled != visible else { return true }
         if enabled {
             guard TouchBarBridge.supported else { return false }
-            if item == nil {
+            if item == nil, TouchBarBridge.traySupported {
                 let newItem = NSCustomTouchBarItem(identifier: identifier)
                 chip.onTap = { [weak self] in _ = self?.showDetails() }
                 chip.onHold = { [weak self] in guard let self else { return }; onOpen?(chip.session) }
                 newItem.view = chip
-                guard TouchBarBridge.register(newItem) else { return false }
-                item = newItem
+                if TouchBarBridge.register(newItem) { item = newItem }
             }
             visible = true
             presentation.enabled()
-            TouchBarBridge.setPresence(identifier, true)
+            refreshPresence()
             let timer = Timer(timeInterval: 1.0 / 24, repeats: true) { [weak self] _ in
                 guard let self, !screenSleeping, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
                 // The Touch Bar host can vend views outside an ordinary
@@ -237,8 +265,10 @@ final class TouchBar: NSObject {
         } else {
             visible = false
             presentation.disabled()
-            TouchBarBridge.close(expanded, dismiss: true)
-            TouchBarBridge.setPresence(identifier, false)
+            cancelPendingPresentation()
+            closeRequestedBar()
+            testRoute = nil
+            if item != nil { TouchBarBridge.setPresence(identifier, false) }
             if let item, TouchBarBridge.unregister(item) { self.item = nil }
             animationTimer?.invalidate()
             animationTimer = nil
@@ -254,20 +284,56 @@ final class TouchBar: NSObject {
     }
 
     private func refreshPresence() {
-        guard visible else { return }
+        guard visible, item != nil else { return }
         TouchBarBridge.setPresence(identifier, true)
     }
 
-    // Explicit recovery from the menu does not depend on a hidden tray button,
-    // a hook event, or a change of mood.
-    @discardableResult
-    func showDetails(showFallback: Bool = true) -> Bool {
+    private func cancelPendingPresentation() {
+        pendingPresentation?.cancel()
+        pendingPresentation = nil
+    }
+
+    private func closeRequestedBar() {
+        if let requestedBar {
+            TouchBarBridge.close(requestedBar, dismiss: true)
+            self.requestedBar = nil
+        }
+    }
+
+    private func request(_ bar: NSTouchBar) -> Bool {
         guard visible else { return false }
+        cancelPendingPresentation()
         refreshPresence()
         presentation.didRequest()
-        let requested = TouchBarBridge.present(expanded, anchor: identifier)
-        if !requested && showFallback { onFallback?() }
-        return requested
+        // Dismiss an earlier presentation so a different route starts clean.
+        closeRequestedBar()
+        let anchor = item == nil ? nil : identifier
+        guard TouchBarBridge.present(bar, route: route, anchor: anchor) else { return false }
+        requestedBar = bar
+        return true
+    }
+
+    // Explicit recovery never opens an unrelated on-screen panel, and does
+    // not depend on an event from either agent.
+    @discardableResult
+    func showDetails() -> Bool {
+        testRoute = nil
+        return request(expanded)
+    }
+
+    @discardableResult
+    func showTest() -> Bool {
+        testRoute = nil
+        guard request(testBar) else { return false }
+        testRoute = route
+        return true
+    }
+
+    @objc private func confirmTest() {
+        guard let confirmedRoute = testRoute else { return }
+        closeRequestedBar()
+        testRoute = nil
+        onTestConfirmed?(confirmedRoute)
     }
 
     func update(session: Session?, sessions: [Session], quotas: [String: ProviderQuota],
@@ -284,10 +350,20 @@ final class TouchBar: NSObject {
         updateModeButton()
         details.needsDisplay = true
         let phase = session.map { SessionMascot.motion(for: $0, at: Date()) }
-        if presentation.shouldPresent(activityChanged: activityChanged,
+        if testRoute == nil, pendingPresentation == nil,
+           presentation.shouldPresent(activityChanged: activityChanged,
                                       active: phase == .working || phase == .waiting,
                                       autoExpand: expandOnActivity, demo: demo) {
-            _ = showDetails(showFallback: false)
+            // The first app launch/update occurs before the run loop has
+            // processed the tray registration. Give DFR time to attach.
+            presentation.didRequest()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, visible, testRoute == nil else { return }
+                pendingPresentation = nil
+                _ = showDetails()
+            }
+            pendingPresentation = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
         }
     }
 
