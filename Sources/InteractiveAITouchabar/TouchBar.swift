@@ -529,16 +529,17 @@ private enum TouchBarTile: Int, CaseIterable, Hashable {
     var id: NSTouchBarItem.Identifier {
         NSTouchBarItem.Identifier("com.interactiveaitouchabar.tile.\(rawValue)")
     }
-    // Widths are preferred, not required; AppKit can compress the native
-    // controls when a system-managed strip or inset reduces the available area.
+    // Keep the overall width budget from v0.7.0, but allocate roughly
+    // 38–40% of it to the pet lane (over a third even with item spacing).
+    // The widths remain compressible when macOS reserves system space.
     func preferredWidth(fullWidth: Bool) -> CGFloat {
         switch self {
-        case .logo: return fullWidth ? 52 : 40
-        case .mascot: return fullWidth ? 180 : 88
-        case .model: return fullWidth ? 210 : 140
-        case .context: return fullWidth ? 170 : 105
-        case .shortLimit, .longLimit: return fullWidth ? 120 : 80
-        case .time: return fullWidth ? 105 : 74
+        case .logo: return fullWidth ? 52 : 36
+        case .mascot: return fullWidth ? 384 : 224
+        case .model: return fullWidth ? 174 : 114
+        case .context: return fullWidth ? 104 : 72
+        case .shortLimit, .longLimit: return fullWidth ? 85 : 56
+        case .time: return fullWidth ? 73 : 49
         }
     }
 }
@@ -583,7 +584,7 @@ private final class TouchBarControls: NSObject {
             button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             button.setContentHuggingPriority(.defaultLow, for: .horizontal)
             let width = button.widthAnchor.constraint(equalToConstant: tile.preferredWidth(fullWidth: true))
-            width.priority = .defaultHigh
+            width.priority = tile == .mascot ? NSLayoutConstraint.Priority(rawValue: 760) : .defaultHigh
             width.isActive = true
             widths[tile] = width
             buttons[tile] = button
@@ -672,11 +673,11 @@ private final class TouchBarControls: NSObject {
             let reset: String
             if expired { reset = "Refresh" }
             else if stale { reset = "Stale" }
-            else { reset = limit.resetsAt.map { compactDuration($0.timeIntervalSince(now)) + " reset" } ?? "No reset" }
+            else { reset = limit.resetsAt.map { "↻ " + compactDuration($0.timeIntervalSince(now)) } ?? "No reset" }
             let progress: Double? = expired || stale ? nil : Double(limit.remainingPercent) / 100
-            setText(tile, title: label + "  " + amount, detail: reset, color: color, progress: progress)
+            setText(tile, title: label + " " + amount, detail: reset, color: color, progress: progress)
         }
-        setText(.time, title: compactDuration(session.elapsed(at: now)), detail: "Session time")
+        setText(.time, title: compactDuration(session.elapsed(at: now)), detail: fullWidth ? "Session time" : "Time")
     }
 
     func redrawMascot() {
@@ -724,7 +725,7 @@ private final class TouchBarControls: NSObject {
         }
         image.isTemplate = false
         button.image = image
-        button.setAccessibilityLabel("Open dashboard, " + (session?.harness.name ?? "AI"))
+        button.setAccessibilityLabel("Toggle dashboard, " + (session?.harness.name ?? "AI"))
     }
 
     private func setText(_ tile: TouchBarTile, title: String, detail: String, color: NSColor = .white,
@@ -734,14 +735,19 @@ private final class TouchBarControls: NSObject {
         guard signatures[tile] != signature else { return }
         signatures[tile] = signature
         let size = imageSize(tile)
+        // In a narrower system-reserved layout use slightly smaller usage
+        // labels, not a smaller mascot lane.
+        let isMetric = tile == .context || tile == .shortLimit || tile == .longLimit || tile == .time
+        let titleSize: CGFloat = !fullWidth && isMetric ? 10 : 12
+        let detailSize: CGFloat = !fullWidth && isMetric ? 8 : 9
         let image = NSImage(size: size, flipped: false) { rect in
             let hasProgress = progress != nil
             let x: CGFloat = 3
             let width = rect.width - 2 * x
             drawTileText(title, at: NSRect(x: x, y: 12, width: width, height: 14),
-                         size: 12, color: color, bold: true)
+                         size: titleSize, color: color, bold: true)
             drawTileText(detail, at: NSRect(x: x, y: hasProgress ? 3 : 0, width: width, height: 11),
-                         size: 9, color: detailColor)
+                         size: detailSize, color: detailColor)
             if let progress {
                 let track = NSRect(x: x, y: 0, width: width, height: 2)
                 NSColor.white.withAlphaComponent(0.2).setFill()

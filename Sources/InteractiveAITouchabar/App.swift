@@ -97,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var timer: Timer?
     private var quotaTimer: Timer?
     private var lastTouchBarPanelRequest = Date.distantPast
+    private var pendingOutsideDismissal: DispatchWorkItem?
 
     init(demo: Bool) {
         state = AppState(demo: demo)
@@ -110,8 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         button.setAccessibilityLabel("Interactive AI Touchbar")
         // Build only on the first deliberate click. No panel appears on launch.
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard let self, Date().timeIntervalSince(lastTouchBarPanelRequest) > 0.35 else { return }
-            hidePanel()
+            self?.scheduleOutsideDismissal()
         }
         localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53, self?.panel?.isKeyWindow == true {
@@ -128,7 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                !state.demo, state.open(session) { return }
             showTouchBarPanel()
         }
-        touchBar.onDashboard = { [weak self] in self?.showTouchBarPanel() }
+        touchBar.onDashboard = { [weak self] in self?.toggleTouchBarDashboard() }
         touchBar.onModel = { [weak self] session in self?.showTouchBarPanel(model: session.id) }
         touchBar.onDetail = { [weak self] session, detail in
             self?.showTouchBarPanel(detail: TouchBarDetailSelection(sessionID: session.id, kind: detail))
@@ -308,16 +308,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func cancelOutsideDismissal() {
+        pendingOutsideDismissal?.cancel()
+        pendingOutsideDismissal = nil
+    }
+
+    private func scheduleOutsideDismissal() {
+        guard panel?.isVisible == true, Date().timeIntervalSince(lastTouchBarPanelRequest) > 0.35 else { return }
+        cancelOutsideDismissal()
+        // A system-modal Touch Bar tap can also generate an outside mouse-down.
+        // Give its native button action a chance to cancel this dismissal,
+        // so a second logo tap does not close and then immediately reopen.
+        let dismissal = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            pendingOutsideDismissal = nil
+            guard Date().timeIntervalSince(lastTouchBarPanelRequest) > 0.35 else { return }
+            hidePanel()
+        }
+        pendingOutsideDismissal = dismissal
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: dismissal)
+    }
+
     private func hidePanel() {
+        cancelOutsideDismissal()
         panel?.orderOut(nil)
         state.modelSelectionID = nil
         state.detailSelection = nil
+    }
+
+    private func toggleTouchBarDashboard() {
+        cancelOutsideDismissal()
+        lastTouchBarPanelRequest = Date()
+        if panel?.isVisible == true {
+            hidePanel()
+        } else {
+            showTouchBarPanel()
+        }
     }
 
     private func showTouchBarPanel(model: String? = nil, detail: TouchBarDetailSelection? = nil) {
         // Some system-modal Touch Bar actions are delivered alongside an
         // outside-click event. Open the anchored panel on the next main-loop
         // turn and avoid immediately dismissing it on that same event.
+        cancelOutsideDismissal()
         lastTouchBarPanelRequest = Date()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -329,6 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showPopover() {
+        cancelOutsideDismissal()
         guard panel?.isVisible != true, let button = status.button,
               let window = button.window else { return }
         // Convert the actual status-item button bounds (not a window-relative
