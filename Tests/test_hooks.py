@@ -72,6 +72,20 @@ class HookSetupTests(unittest.TestCase):
         self.cli("uninstall", "claude")
         self.assertNotIn("statusLine", json.loads(self.claude.read_text()))
 
+    def test_upgrade_installs_pre_tool_events_without_removing_custom_hooks(self):
+        for name, path in (("codex", self.codex), ("claude", self.claude)):
+            self.cli("install", name)
+            data = json.loads(path.read_text())
+            data["hooks"]["PreToolUse"] = [{"hooks": [{"type": "command", "command": "echo existing"}]}]
+            self.write(path, data)
+            self.assertEqual(self.status()[name]["state"], "repair")
+            self.cli("install", name)
+            repaired = json.loads(path.read_text())["hooks"]["PreToolUse"]
+            commands = [handler["command"] for entry in repaired for handler in entry["hooks"]]
+            self.assertIn("echo existing", commands)
+            self.assertTrue(any(self.binary.name + " hook " + name in command or " hook " + name in command for command in commands))
+            self.assertEqual(self.status()[name]["state"], "configured")
+
     def test_one_broken_config_does_not_block_other_agent(self):
         self.codex.parent.mkdir(parents=True)
         self.codex.write_text("not json")
