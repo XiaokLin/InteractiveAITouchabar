@@ -29,4 +29,4 @@ if [[ -e "$target" || -L "$target" ]]; then
     exit 0
 fi
 mv "$stage" "$target"
-printf 'GPT-pet installed. Relaunch Interactive AI Touchbar to use it.\n'
+printf 'GPT-pet installed. Reopen the Interactive AI Touchbar dashboard and choose GPT-chan.\n'

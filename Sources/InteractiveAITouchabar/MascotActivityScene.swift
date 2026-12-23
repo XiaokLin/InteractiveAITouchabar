@@ -27,97 +27,26 @@ private struct PixelCanvas {
     let context: CGContext
     let bounds: CGRect
     let scale: CGFloat
-    var flipped = false
 
-    init(_ context: CGContext, _ bounds: CGRect, flipped: Bool = false) {
+    init(_ context: CGContext, _ bounds: CGRect) {
         self.context = context
         self.bounds = bounds
         self.scale = min(bounds.width / 24, bounds.height / 24)
-        self.flipped = flipped
     }
 
     func block(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ rgb: UInt32) {
         let ox = (bounds.midX - 12 * scale).rounded(.down)
         let oy = (bounds.midY - 12 * scale).rounded(.down)
-        let px = flipped ? 24 - x - w : x
         let color = CGColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255,
                             green: CGFloat((rgb >> 8) & 255) / 255,
                             blue: CGFloat(rgb & 255) / 255, alpha: 1)
         context.setFillColor(color)
-        context.fill(CGRect(x: ox + CGFloat(px) * scale, y: oy + CGFloat(24 - y - h) * scale,
+        context.fill(CGRect(x: ox + CGFloat(x) * scale, y: oy + CGFloat(24 - y - h) * scale,
                             width: CGFloat(w) * scale, height: CGFloat(h) * scale))
     }
 }
 
-// 24x24, hand-authored sprite. Bold silhouette, minimal shading, eight colors.
-// T = dark outline, P = violet, L = lavender, W = white, S = silver,
-// F = warm face, E = dark eyes, H = blush. Dots are transparent.
-enum PixelMascotScene {
-    private static let palette: [Character: UInt32] = [
-        "T": 0x392E58, "P": 0x9064CE, "L": 0xC8B2FF, "W": 0xF9F7FF,
-        "S": 0xB9B8DA, "F": 0xFFE1CF, "E": 0x50348E, "H": 0xE69CA7
-    ]
-    private static let sprite = [
-        "........................",
-        ".....PP..........PP.....",
-        "....PTLP........PLTP....",
-        "....PTLLP......PLLTP....",
-        ".....PLTWWWWWWWTLP......",
-        "......TWWWWWWWWWT.......",
-        ".....TWWWWWWWWWWWT......",
-        "....TWWWWWWWWWWWWWT.....",
-        "....TWWWWWWWWWWWWWT.....",
-        "....TWWWWFFFFFWWWST.....",
-        "....TWWWFFFFFFFWWST.....",
-        "....TWWFEEFFFEEFWST.....",
-        "....TWWFEEFFFEEFWST.....",
-        "....TWSFHFFFFFHFST......",
-        ".....TWSFFFTFFFST.......",
-        "......TTWFFFFWTT........",
-        "........TPPPPT..........",
-        ".......TPLLLLPT.........",
-        "......TFPLLLLPFT...PP...",
-        ".......TPLLLLPT..PPLT...",
-        "........TPPPPT.PPLT.....",
-        "........TPTTPTPLT.......",
-        ".......TLLTTLTT.........",
-        "........................"
-    ]
-
-    static func drawPet(in bounds: CGRect, cue: MascotCue, elapsed: Double, waving: Bool, reduceMotion: Bool, context: CGContext) {
-        let walk = MascotWalk.at(elapsed, enabled: cue == .idle && !waving && !reduceMotion && bounds.width >= 75)
-        let size = min(CGFloat(24), min(bounds.height, bounds.width))
-        let x = (bounds.minX + (bounds.width - size) * walk.position).rounded()
-        let canvas = PixelCanvas(context, CGRect(x: x, y: bounds.midY - size / 2, width: size, height: size),
-                                 flipped: walk.direction < 0)
-        let beat = reduceMotion ? 0 : Int(elapsed * 6)
-        let hop = !reduceMotion && (waving || cue == .done || cue == .resume) && beat % 4 == 1 ? -1 : 0
-        let sad = cue == .error || cue == .paused
-        let blink = !reduceMotion && (Int(elapsed * 8) % 29 == 28 || sad && beat % 3 == 1)
-        context.saveGState()
-        context.setShouldAntialias(false)
-        for (y, row) in sprite.enumerated() {
-            for (x, ch) in row.enumerated() {
-                guard var color = palette[ch] else { continue }
-                if blink && ch == "E" && y == 11 { color = palette["F"] ?? color }
-                if sad && y == 14 && x == 11 { color = palette["F"] ?? color }
-                let step = walk.direction != 0 && y >= 21 && ((x < 11) == (beat % 2 == 0)) ? -1 : 0
-                canvas.block(x, y + hop + step, 1, 1, color)
-            }
-        }
-        if waving || cue == .done {
-            // Small waving hand; a heart above it instead of intricate face animation.
-            canvas.block(16, 15 + hop, 2, 3, 0xC8B2FF)
-            canvas.block(17, 13 + hop + beat % 2, 2, 2, 0xFFE1CF)
-            canvas.block(19, 3, 2, 2, 0xF29CB1)
-            canvas.block(22, 3, 2, 2, 0xF29CB1)
-            canvas.block(19, 5, 5, 1, 0xF29CB1)
-            canvas.block(20, 6, 3, 1, 0xF29CB1)
-            canvas.block(21, 7, 1, 1, 0xF29CB1)
-        }
-        context.restoreGState()
-    }
-
+enum MascotActivityScene {
     // Small adjacent animated prop at native Touch Bar scale. The glyphs are
     // generic, never render tool arguments, URLs, commands, or prompt text.
     static func drawProp(_ cue: MascotCue, in bounds: CGRect, elapsed: Double, context: CGContext) {

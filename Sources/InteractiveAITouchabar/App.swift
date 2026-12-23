@@ -122,6 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         state.onChange = { [weak self] in self?.render() }
+        state.onMascotChange = { [weak self] in self?.touchBar.refreshMascot() }
         touchBar.onOpen = { [weak self] selected in
             guard let self else { return }
             if let selected, let session = state.sessions.first(where: { $0.id == selected.id }),
@@ -184,6 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func showStatusMenu(from button: NSStatusBarButton) {
         state.refreshLoginStatus()
+        state.refreshCodexMascots()
         let menu = NSMenu()
         menu.autoenablesItems = false
 
@@ -214,9 +216,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add("Check Physical Touch Bar…", #selector(showForegroundCheck))
         let mascots = NSMenu(title: "Codex mascot")
         mascots.autoenablesItems = false
-        let effective = GPTPetSprite.effectiveChoice
+        let effective = state.codexMascotChoice
         for choice in CodexMascotChoice.allCases {
-            let available = GPTPetSprite.isAvailable(choice)
+            let available = state.availableCodexMascots.contains(choice)
             let item = mascots.addItem(withTitle: choice.title + (available ? "" : " (not installed)"),
                                        action: #selector(selectCodexMascot(_:)), keyEquivalent: "")
             item.target = self
@@ -259,9 +261,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc private func selectCodexMascot(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
-              let choice = CodexMascotChoice(rawValue: raw), GPTPetSprite.isAvailable(choice) else { return }
-        GPTPetSprite.selected = choice
-        touchBar.refreshMascot()
+              let choice = CodexMascotChoice(rawValue: raw) else { return }
+        state.selectCodexMascot(choice)
     }
     @objc private func toggleDemoFromMenu() { state.toggleDemo() }
     @objc private func toggleLoginFromMenu() { state.toggleLogin() }
@@ -370,6 +371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let frame = StatusPanelPlacement.frame(anchor: anchor, visibleFrame: screen.visibleFrame)
         state.checkConnections()
         state.refreshLoginStatus()
+        state.refreshCodexMascots()
         let windowPanel: StatusPanel
         if let panel {
             windowPanel = panel
@@ -481,10 +483,13 @@ final class AppState: ObservableObject {
     @Published var detailSelection: TouchBarDetailSelection?
     @Published private(set) var quotaWarning = UserDefaults.standard.object(forKey: "quotaWarning") as? Int ?? 10
     @Published private(set) var loginStatus = SMAppService.mainApp.status
+    @Published private(set) var codexMascotChoice = GPTPetSprite.effectiveChoice
+    @Published private(set) var availableCodexMascots: Set<CodexMascotChoice> = []
     private var cachedLedger = SessionLedger()
     private var lastRevision: SessionStore.Revision?
     private var loadedLedger = false
     var onChange: (() -> Void)?
+    var onMascotChange: (() -> Void)?
     var onShowTouchBar: (() -> Bool)?
     var onTestTouchBar: (() -> Bool)?
     private let store = SessionStore()
@@ -580,6 +585,24 @@ final class AppState: ObservableObject {
     }
 
     func refreshLoginStatus() { loginStatus = SMAppService.mainApp.status }
+
+    func refreshCodexMascots() {
+        GPTPetSprite.retryMissingPacks()
+        let available = Set(CodexMascotChoice.allCases.filter { GPTPetSprite.isAvailable($0) })
+        if availableCodexMascots != available { availableCodexMascots = available }
+        let effective = GPTPetSprite.effectiveChoice
+        if codexMascotChoice != effective {
+            codexMascotChoice = effective
+            onMascotChange?()
+        }
+    }
+
+    func selectCodexMascot(_ choice: CodexMascotChoice) {
+        guard GPTPetSprite.isAvailable(choice) else { return }
+        GPTPetSprite.selected = choice
+        codexMascotChoice = choice
+        onMascotChange?()
+    }
 
     func toggleLogin() {
         do {
@@ -880,7 +903,8 @@ struct SessionPanel: View {
             .frame(maxHeight: .infinity)
             .clipped()
             Divider()
-             HStack {
+            mascotPicker
+            HStack {
                 Button(state.demo ? "Exit demo" : "Try demo", action: state.toggleDemo)
                 if !state.demo && !state.sessions.isEmpty {
                     Button(showConnections ? "Sessions" : "Connections") {
@@ -934,6 +958,34 @@ struct SessionPanel: View {
                 Text(message).font(.caption2).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    private var mascotPicker: some View {
+        HStack {
+            Text("GPT mascot").font(.callout)
+            Spacer(minLength: 8)
+            Menu {
+                ForEach(CodexMascotChoice.allCases, id: \.self) { choice in
+                    let available = state.availableCodexMascots.contains(choice)
+                    Button((state.codexMascotChoice == choice ? "✓ " : "") + choice.title + (available ? "" : " (not installed)")) {
+                        state.selectCodexMascot(choice)
+                    }
+                    .disabled(!available)
+                }
+                if state.availableCodexMascots.count < CodexMascotChoice.allCases.count {
+                    Divider()
+                    Button("Install missing mascots…") {
+                        if let url = URL(string: "https://github.com/XiaokLin/InteractiveAITouchabar#codex-mascots") {
+                            _ = NSWorkspace.shared.open(url)
+                        }
+                    }
+                }
+            } label: {
+                Text(state.codexMascotChoice.title).lineLimit(1)
+            }
+            .fixedSize()
+            .accessibilityLabel("Choose GPT mascot: " + state.codexMascotChoice.title)
         }
     }
 

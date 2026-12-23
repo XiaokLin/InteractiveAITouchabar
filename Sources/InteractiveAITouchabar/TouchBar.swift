@@ -204,9 +204,6 @@ final class TouchBar: NSObject {
     private var screenSleeping = false
     private let mascot = TouchBarMascot()
     private var currentSession: Session?
-    private var pickerSessionID: String?
-    private var pickerActions: [ObjectIdentifier: () -> Void] = [:]
-    private var demoMode = false
     private lazy var trayButton: NSButton = {
         let button = NSButton(title: "AI", target: self, action: #selector(openFromTray))
         // A standard AppKit button with a concrete frame eliminates the
@@ -280,7 +277,6 @@ final class TouchBar: NSObject {
             presentation.disabled()
             cancelPendingPresentation()
             closeRequestedBar()
-            clearPicker()
             testRoute = nil
             if item != nil { TouchBarBridge.setPresence(identifier, false) }
             if let item, TouchBarBridge.unregister(item) { self.item = nil }
@@ -334,8 +330,8 @@ final class TouchBar: NSObject {
         if let requestedBar, requestedBar !== bar || requestedRoute != route {
             closeRequestedBar(dismiss: false)
         }
-        if bar === expanded || pickerSessionID != nil {
-            if bar === expanded { controls.configure(route: route) }
+        if bar === expanded {
+            controls.configure(route: route)
             if !closeBoxSuppressed { closeBoxSuppressed = TouchBarBridge.setCloseBoxVisible(false) }
         } else {
             restoreCloseBox()
@@ -355,14 +351,12 @@ final class TouchBar: NSObject {
     // not depend on an event from either agent.
     @discardableResult
     func showDetails() -> Bool {
-        clearPicker()
         testRoute = nil
         return request(expanded)
     }
 
     @discardableResult
     func showTest() -> Bool {
-        clearPicker()
         testRoute = nil
         guard request(testBar) else { return false }
         testRoute = route
@@ -381,11 +375,6 @@ final class TouchBar: NSObject {
                 quotaWarning: Int, attention: Int, demo: Bool, expandOnActivity: Bool) {
         let activityChanged = mascot.update(session: session)
         currentSession = session
-        let modeChanged = demoMode != demo
-        demoMode = demo
-        if let id = pickerSessionID, id != session?.id || requestedRoute != route || modeChanged {
-            _ = showDetails()
-        }
         let mark = session.map { ModelMark(session: $0) } ?? ModelMark(nil)
         let logo = ModelLogo.menuImage(for: mark)
         trayButton.image = logo
@@ -401,7 +390,7 @@ final class TouchBar: NSObject {
         controls.configure(route: route)
         controls.update(session: session, quotas: quotas, quotaWarning: quotaWarning, demo: demo)
         let phase = session.map { SessionMascot.motion(for: $0, at: Date()) }
-        if testRoute == nil, pendingPresentation == nil, pickerSessionID == nil,
+        if testRoute == nil, pendingPresentation == nil,
            presentation.shouldPresent(activityChanged: activityChanged,
                                       active: phase == .working || phase == .waiting,
                                       autoExpand: expandOnActivity, demo: demo) {
@@ -442,180 +431,12 @@ final class TouchBar: NSObject {
             mascot.react()
             controls.redrawMascot()
             onOpen?(session)
-        case .model: showModels(session)
-        case .effort: showEfforts(session, model: ModelCatalog.current(for: session), effortOnly: true)
+        case .model, .effort: break // Read-only indicators; no action is registered.
         case .context: onDetail?(session, .context)
         case .shortLimit, .longLimit: onDetail?(session, .limits)
         case .time: onDetail?(session, .time)
         }
     }
-
-    // Separate native modal bars replace the main view while picking, so
-    // model and effort buttons need no desktop panel or synthetic key events.
-    private struct PickerButton {
-        let title: String
-        let width: CGFloat
-        let action: (() -> Void)?
-    }
-
-    private func clearPicker() {
-        pickerSessionID = nil
-        pickerActions.removeAll()
-    }
-
-    @objc private func pickerPressed(_ sender: NSButton) {
-        guard let id = pickerSessionID, id == currentSession?.id else {
-            _ = showDetails()
-            return
-        }
-        pickerActions[ObjectIdentifier(sender)]?()
-    }
-
-    private func pickerPage(_ session: Session, buttons: [PickerButton]) {
-        guard session.id == currentSession?.id else { _ = showDetails(); return }
-        pickerSessionID = session.id
-        pickerActions.removeAll()
-        let page = NSTouchBar()
-        var items: [NSTouchBarItem] = []
-        let back = PickerButton(title: "‹ Back", width: 62, action: { [weak self] in _ = self?.showDetails() })
-        for (index, entry) in ([back] + buttons).enumerated() {
-            let id = NSTouchBarItem.Identifier("com.interactiveaitouchabar.picker.\(index)")
-            let item = NSCustomTouchBarItem(identifier: id)
-            let button = NSButton(title: entry.title, target: self, action: #selector(pickerPressed(_:)))
-            button.bezelStyle = .rounded
-            button.font = .systemFont(ofSize: 12, weight: .medium)
-            button.setAccessibilityLabel(entry.title)
-            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            let constraint = button.widthAnchor.constraint(equalToConstant: entry.width)
-            constraint.priority = .defaultHigh
-            constraint.isActive = true
-            if let action = entry.action { pickerActions[ObjectIdentifier(button)] = action }
-            else { button.isEnabled = false }
-            item.view = button
-            items.append(item)
-        }
-        page.templateItems = Set(items)
-        page.defaultItemIdentifiers = items.map(\.identifier)
-        if !request(page) { clearPicker(); _ = showDetails() }
-    }
-
-    private func showModels(_ session: Session, page: Int = 0, options existing: [PickerModel]? = nil) {
-        let options = existing ?? ModelCatalog.models(for: session)
-        let perPage = route == .fullWidth ? 5 : 3
-        let last = max(0, (options.count - 1) / perPage)
-        let index = min(last, max(0, page))
-        var buttons: [PickerButton] = options.dropFirst(index * perPage).prefix(perPage).map { model in
-            let selected = ModelCatalog.sameModel(model.id, session.model) ? "✓ " : ""
-            return PickerButton(title: selected + model.title, width: route == .fullWidth ? 132 : 105,
-                                action: { [weak self] in self?.showEfforts(session, model: model, effortOnly: false) })
-        }
-        if index > 0 {
-            buttons.insert(PickerButton(title: "‹ Models", width: 70, action: { [weak self] in
-                self?.showModels(session, page: index - 1, options: options)
-            }), at: 0)
-        }
-        if index < last {
-            buttons.append(PickerButton(title: "More ›", width: 66, action: { [weak self] in
-                self?.showModels(session, page: index + 1, options: options)
-            }))
-        } else {
-            buttons.append(PickerButton(title: "Native picker", width: 100, action: { [weak self] in
-                self?.copyNativePicker(session)
-            }))
-        }
-        pickerPage(session, buttons: buttons)
-    }
-
-    private func showEfforts(_ session: Session, model: PickerModel, effortOnly: Bool, page: Int = 0) {
-        let perPage = route == .fullWidth ? 6 : 4
-        let efforts = model.efforts
-        let last = max(0, (efforts.count - 1) / perPage)
-        let index = min(last, max(0, page))
-        let modelLabel = model.verifiedCatalog ? model.title : model.title + " · guide"
-        var buttons = [PickerButton(title: modelLabel, width: route == .fullWidth ? 134 : 108, action: nil)]
-        buttons += efforts.dropFirst(index * perPage).prefix(perPage).map { effort in
-            let current = ModelCatalog.sameModel(model.id, session.model) && effort == session.effort
-            return PickerButton(title: (current ? "✓ " : "") + effort.capitalized, width: 72, action: { [weak self] in
-                self?.selectEffort(session, model: model, effort: effort, effortOnly: effortOnly)
-            })
-        }
-        if index > 0 {
-            buttons.append(PickerButton(title: "‹", width: 34, action: { [weak self] in
-                self?.showEfforts(session, model: model, effortOnly: effortOnly, page: index - 1)
-            }))
-        }
-        if index < last {
-            buttons.append(PickerButton(title: "More ›", width: 64, action: { [weak self] in
-                self?.showEfforts(session, model: model, effortOnly: effortOnly, page: index + 1)
-            }))
-        } else {
-            buttons.append(PickerButton(title: "Native picker", width: 100, action: { [weak self] in
-                self?.copyNativePicker(session, effortOnly: effortOnly)
-            }))
-        }
-        if !effortOnly {
-            if efforts.isEmpty && session.harness == .claude {
-                buttons.append(PickerButton(title: "Copy model", width: 104, action: { [weak self] in
-                    guard let self else { return }
-                    let command = "/model " + model.id
-                    let copied = copyCommand(command)
-                    let message = demoMode ? "Demo: " + command : copied ? "Copied " + command + " — paste in agent" : "Clipboard unavailable"
-                    pickerPage(session, buttons: [PickerButton(title: message, width: 300, action: nil)])
-                }))
-            }
-            buttons.append(PickerButton(title: "Models", width: 68, action: { [weak self] in self?.showModels(session) }))
-        }
-        pickerPage(session, buttons: buttons)
-    }
-
-    private func copyCommand(_ command: String) -> Bool {
-        if demoMode { return true }
-        NSPasteboard.general.clearContents()
-        return NSPasteboard.general.setString(command, forType: .string)
-    }
-
-    private func copyNativePicker(_ session: Session, effortOnly: Bool = false) {
-        let command = session.harness == .claude && effortOnly ? "/effort" : "/model"
-        let copied = copyCommand(command)
-        let message = demoMode ? "Demo: " + command : copied ? "Copied " + command + " — paste in agent" : "Clipboard unavailable"
-        pickerPage(session, buttons: [PickerButton(title: message, width: 300, action: nil)])
-    }
-
-    private func selectEffort(_ session: Session, model: PickerModel, effort: String, effortOnly: Bool) {
-        if session.harness == .codex {
-            // Codex's native /model picker controls both fields; don't invent
-            // an inline /effort command or inject a command into a live thread.
-            let copied = copyCommand("/model")
-            let message = demoMode ? "Demo: /model" : copied ? "Copied /model — select in agent" : "Clipboard unavailable"
-            let summary = model.title + " · " + effort.capitalized
-            pickerPage(session, buttons: [
-                PickerButton(title: message, width: 252, action: nil),
-                PickerButton(title: summary, width: 235, action: nil)
-            ])
-        } else if effortOnly {
-            let command = "/effort " + effort
-            let copied = copyCommand(command)
-            let message = demoMode ? "Demo: " + command : copied ? "Copied " + command + " — paste in agent" : "Clipboard unavailable"
-            pickerPage(session, buttons: [PickerButton(title: message, width: 300, action: nil)])
-        } else {
-            // Claude slash commands may update future defaults; copy them
-            // separately so a multiline paste cannot submit both at once.
-            let modelCommand = "/model " + model.id
-            let effortCommand = "/effort " + effort
-            let copied = copyCommand(modelCommand)
-            let message = demoMode ? "Demo: " + modelCommand : copied ? "Copied " + modelCommand + " — paste first" : "Clipboard unavailable"
-            pickerPage(session, buttons: [
-                PickerButton(title: message, width: 276, action: nil),
-                PickerButton(title: "Copy " + effortCommand, width: 190, action: { [weak self] in
-                    guard let self else { return }
-                    let ok = copyCommand(effortCommand)
-                    let result = demoMode ? "Demo: " + effortCommand : ok ? "Copied " + effortCommand + " — paste next" : "Clipboard unavailable"
-                    pickerPage(session, buttons: [PickerButton(title: result, width: 300, action: nil)])
-                })
-            ])
-        }
-    }
-
 }
 
 private final class TouchBarMascot {
@@ -674,20 +495,17 @@ private final class TouchBarMascot {
         let sceneCue: MascotCue = waving ? .done : cue
         let t = reduceMotion ? 0 : (waving ? waveElapsed ?? 0 : elapsed)
         // In an active scene keep the pet and its prop together and centered.
-        // During idle give the two GPT mascots the full lane to wander.
-        let showProp = sceneCue.showsProp && bounds.width >= 68
-        let groupWidth: CGFloat = character == .claude ? 84 : 56
-        let petWidth: CGFloat = character == .claude ? 54 : 26
+        // Sprite packs wander in the full lane while idle; the original
+        // Codex and Claude skins keep their procedural animation renderer.
+        let pet = character == .codex ? GPTPetSprite.active : nil
+        let groupWidth: CGFloat = pet == nil ? 84 : 56
+        let petWidth: CGFloat = pet == nil ? 54 : 26
+        let showProp = sceneCue.showsProp && bounds.width >= groupWidth
         let petBounds = showProp
             ? NSRect(x: bounds.midX - groupWidth / 2, y: bounds.minY, width: petWidth, height: bounds.height)
             : bounds
-        if character == .codex {
-            if let pet = GPTPetSprite.active {
-                _ = pet.draw(cue: sceneCue, elapsed: t, waving: waving, in: petBounds, reduceMotion: reduceMotion)
-            } else {
-                PixelMascotScene.drawPet(in: petBounds, cue: sceneCue, elapsed: t, waving: waving,
-                                         reduceMotion: reduceMotion, context: graphics)
-            }
+        if let pet {
+            _ = pet.draw(cue: sceneCue, elapsed: t, waving: waving, in: petBounds, reduceMotion: reduceMotion)
         } else {
             let mood: Mood
             switch sceneCue {
@@ -700,7 +518,7 @@ private final class TouchBarMascot {
             case .done: mood = .done
             case .error: mood = .error
             }
-            let scene = Scene(skin: .claude, mood: mood, t: t, title: "", subtitle: "")
+            let scene = Scene(skin: character == .claude ? .claude : .codex, mood: mood, t: t, title: "", subtitle: "")
             let width = min(petBounds.width, 54)
             graphics.saveGState()
             graphics.translateBy(x: petBounds.midX - width / 2, y: petBounds.maxY)
@@ -710,7 +528,7 @@ private final class TouchBarMascot {
         }
         if showProp {
             let prop = NSRect(x: petBounds.maxX + 3, y: bounds.minY, width: 24, height: bounds.height)
-            PixelMascotScene.drawProp(sceneCue, in: prop, elapsed: t, context: graphics)
+            MascotActivityScene.drawProp(sceneCue, in: prop, elapsed: t, context: graphics)
         }
         return true
     }
@@ -729,14 +547,16 @@ private enum TouchBarTile: Int, CaseIterable, Hashable {
         switch self {
         case .logo: return "Dashboard"
         case .mascot: return "Return to session"
-        case .model: return "Change model"
-        case .effort: return "Change effort"
+        case .model: return "Current model"
+        case .effort: return "Reasoning effort"
         case .context: return "Context window"
         case .shortLimit: return "Short plan limit"
         case .longLimit: return "Long plan limit"
         case .time: return "Session time"
         }
     }
+    var isReadOnly: Bool { self == .model || self == .effort }
+
     var id: NSTouchBarItem.Identifier {
         NSTouchBarItem.Identifier("com.interactiveaitouchabar.tile.\(rawValue)")
     }
@@ -767,14 +587,14 @@ private func sessionColor(_ session: Session) -> NSColor {
     }
 }
 
-// An ordinary native NSButton is the responder of every distinct bar item.
-// Images decorate the buttons; no overlay views or gesture recognizers
-// participate in hit testing. Targets remain retained for the bar lifetime.
+// Interactive tiles retain native NSButton responders; model and effort are
+// plain image views, with no targets, gestures, or modal picker pages.
 private final class TouchBarControls: NSObject {
     var onAction: ((TouchBarTile) -> Void)?
     private let mascot: TouchBarMascot
     private var widths: [TouchBarTile: NSLayoutConstraint] = [:]
     private var buttons: [TouchBarTile: NSButton] = [:]
+    private var indicators: [TouchBarTile: NSImageView] = [:]
     private var signatures: [TouchBarTile: String] = [:]
     private var session: Session?
     private var quotas: [String: ProviderQuota] = [:]
@@ -786,29 +606,43 @@ private final class TouchBarControls: NSObject {
         self.mascot = mascot
         super.init()
         for tile in TouchBarTile.allCases {
-            let button = NSButton(title: "", target: self, action: #selector(pressed(_:)))
-            button.tag = tile.rawValue
-            button.setButtonType(.momentaryPushIn)
-            button.bezelStyle = .rounded
-            button.imagePosition = .imageOnly
-            button.imageScaling = .scaleProportionallyDown
-            button.setAccessibilityLabel(tile.title)
-            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            button.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            let width = button.widthAnchor.constraint(equalToConstant: tile.preferredWidth(fullWidth: true))
+            let view: NSView
+            if tile.isReadOnly {
+                let indicator = NSImageView(frame: .zero)
+                indicator.imageScaling = .scaleProportionallyDown
+                indicator.isEditable = false
+                indicator.setAccessibilityLabel(tile.title)
+                indicators[tile] = indicator
+                view = indicator
+            } else {
+                let button = NSButton(title: "", target: self, action: #selector(pressed(_:)))
+                button.tag = tile.rawValue
+                button.setButtonType(.momentaryPushIn)
+                button.bezelStyle = .rounded
+                button.imagePosition = .imageOnly
+                button.imageScaling = .scaleProportionallyDown
+                button.setAccessibilityLabel(tile.title)
+                buttons[tile] = button
+                view = button
+            }
+            view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let width = view.widthAnchor.constraint(equalToConstant: tile.preferredWidth(fullWidth: true))
             width.priority = tile == .mascot ? NSLayoutConstraint.Priority(rawValue: 760) : .defaultHigh
             width.isActive = true
             widths[tile] = width
-            buttons[tile] = button
         }
     }
 
     lazy var bar: NSTouchBar = {
         let bar = NSTouchBar()
         let items: [NSTouchBarItem] = TouchBarTile.allCases.compactMap { tile -> NSTouchBarItem? in
-            guard let button = buttons[tile] else { return nil }
+            let view: NSView
+            if let indicator = indicators[tile] { view = indicator }
+            else if let button = buttons[tile] { view = button }
+            else { return nil }
             let item = NSCustomTouchBarItem(identifier: tile.id)
-            item.view = button
+            item.view = view
             return item
         }
         bar.templateItems = Set(items)
@@ -855,10 +689,10 @@ private final class TouchBarControls: NSObject {
         let now = Date()
         setLogo(session)
         let detail = (demo ? "DEMO · " : "") + session.phaseLabel
-        setText(.model, title: session.modelName + "  ⌄", detail: detail,
-                detailColor: sessionColor(session), accessibility: "Change model, " + session.modelName + ", " + detail)
-        setText(.effort, title: session.effort.map { $0.capitalized + " ⌄" } ?? "— ⌄",
-                detail: "Effort", accessibility: "Change effort, " + (session.effort ?? "not reported"))
+        setText(.model, title: session.modelName, detail: detail,
+                detailColor: sessionColor(session), accessibility: "Current model, " + session.modelName + ", " + detail)
+        setText(.effort, title: session.effort?.capitalized ?? "—",
+                detail: "Effort", accessibility: "Reasoning effort, " + (session.effort ?? "not reported"))
         let context = session.usage?.context
         var fraction: Double?
         if let remaining = context?.remaining, let capacity = context?.capacity, capacity > 0 {
@@ -945,7 +779,7 @@ private final class TouchBarControls: NSObject {
 
     private func setText(_ tile: TouchBarTile, title: String, detail: String, color: NSColor = .white,
                          detailColor: NSColor = .lightGray, progress: Double? = nil, accessibility: String? = nil) {
-        guard let button = buttons[tile] else { return }
+        guard buttons[tile] != nil || indicators[tile] != nil else { return }
         let signature = [title, detail, color.description, detailColor.description, String(progress ?? -1)].joined(separator: "|")
         guard signatures[tile] != signature else { return }
         signatures[tile] = signature
@@ -977,8 +811,14 @@ private final class TouchBarControls: NSObject {
             return true
         }
         image.isTemplate = false
-        button.image = image
-        button.setAccessibilityLabel(accessibility ?? tile.title + ", " + title + ", " + detail)
+        let label = accessibility ?? tile.title + ", " + title + ", " + detail
+        if let indicator = indicators[tile] {
+            indicator.image = image
+            indicator.setAccessibilityLabel(label)
+        } else if let button = buttons[tile] {
+            button.image = image
+            button.setAccessibilityLabel(label)
+        }
     }
 
     @objc private func pressed(_ sender: NSButton) {

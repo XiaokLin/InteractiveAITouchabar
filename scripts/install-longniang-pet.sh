@@ -24,4 +24,4 @@ if [[ -e "$target" || -L "$target" ]]; then
     exit 0
 fi
 mv "$stage" "$target"
-printf 'Longniang installed. Relaunch Interactive AI Touchbar and select it in the Codex mascot menu.\n'
+printf 'Longniang installed. Reopen the Interactive AI Touchbar dashboard and choose Longniang.\n'
