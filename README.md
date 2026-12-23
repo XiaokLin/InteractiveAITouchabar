@@ -13,7 +13,7 @@ cd InteractiveAITouchabar
 open dist/InteractiveAITouchabar.app --args --demo
 ```
 
-On a detected Touch Bar Mac, the bar is enabled by default for new installs; existing preferences are retained. Click **Show Touch Bar** in the menu bar panel to explicitly request the expanded bar, even without a running agent. The **Touch Bar** toggle disables the integration and restores the normal system bar. The demo cycles through editing, terminal work, a Codex approval overriding the Claude pin, thinking, reading, completed and failed states; extra sample sessions exercise paging. The characters blink or walk when idle, hammer while editing, type during commands, read during searches, shrug for attention and celebrate completion. Reduced Motion is respected. These are sample sessions, not real usage.
+On a detected Touch Bar Mac, the bar is enabled by default for new installs; existing preferences are retained. Click **Show** in the menu bar panel to explicitly request the expanded bar, even without a running agent. The **Touch Bar** toggle disables the integration and restores the normal system bar. The demo cycles through editing, terminal work, a Codex approval overriding the Claude pin, thinking, reading, completed and failed states; extra sample sessions exercise paging. The characters blink or walk when idle, hammer while editing, type during commands, read during searches, shrug for attention and celebrate completion. Reduced Motion is respected. These are sample sessions, not real usage.
 
 Choose **Exit demo** to use live sessions. Keep the app bundle at a stable path, quit the previous version before rebuilding, and reopen it afterward. If the checkout is in a synced folder that adds unwanted bundle metadata, set `IAT_BUILD_DIR` to a local directory.
 
@@ -67,16 +67,18 @@ Hermes is no longer an integration. The app ignores former Hermes hook messages 
 
 ## If the Touch Bar still shows system controls
 
-1. Quit any earlier Interactive AI Touchbar instance (Settings menu → Quit), rebuild, and reopen the new bundle.
+1. Quit any earlier Interactive AI Touchbar instance (Settings menu → Quit or Activity Monitor → Quit), rebuild, and reopen the new bundle. The app opens its menu panel only when requested; click the status icon to access it.
 2. In System Settings → Keyboard → Touch Bar Settings, set **Touch Bar shows** to **App Controls** and enable **Show Control Strip**. If expanded, collapse the system Control Strip. Temporarily quit any competing Touch Bar customizer.
-3. In the app choose **Try demo**, then **Show Touch Bar**. This deliberately does not depend on hooks or live sessions. You should see the demo mascot and sample data; **Next example** switches agent/state.
-4. If nothing changes, run the following read-only diagnostic and share its output. It lists hardware/OS and available API selectors, not your agent data.
+3. Click **Test** in the panel footer. The default presentation method, **Direct (no tray)**, uses the modal API without relying on a tray identifier. Look for the native button **AI Touch Bar test — tap me** and tap it. Confirmation in the panel means the button sent an actual physical test action.
+4. If the physical display remains unchanged, choose **Gear → Touch Bar presentation → Tray (legacy API)** and click **Test** again. Repeat for **Tray (placement API)**. The selected method is saved. A request alone does not verify that a button was rendered.
+5. Once a physical test succeeds, choose **Try demo** and click **Show**. If the native test works but the demo does not, report that distinction: it isolates the custom Touch Bar layout rather than the modal bridge. **Next example** switches agent/state.
+6. If no method works, run the following read-only diagnostic and share its output. It lists hardware/OS and available API selectors, not your agent data.
 
 ```sh
 ./dist/InteractiveAITouchabar.app/Contents/MacOS/InteractiveAITouchabar touchbar-diagnostics
 ```
 
-Availability of private API symbols is not proof that the bar physically appeared. The app periodically reasserts tray presence and after screen wake, but does not force a modal open on every refresh. Use the menu to retry; disable the toggle to restore system controls.
+Availability of private API symbols is not proof that the bar physically appeared. The app periodically reasserts tray presence and after screen wake, but does not force a modal open on every refresh. Use the menu to retry a different method; disable the toggle to restore system controls. The direct method does not require the tray registration to succeed. The system close control is not suppressed.
 
 ## Metrics and supported apps
 

@@ -38,9 +38,18 @@ enum InteractiveAITouchabar {
     }
 }
 
+// A fixed-size, nonactivating status panel avoids NSPopover's intrinsic-size
+// negotiation (and off-anchor placement) on newer versions of macOS.
+private final class StatusPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let popover = NSPopover()
+    private var panel: StatusPanel?
+    private var globalClickMonitor: Any?
+    private var localEventMonitor: Any?
     private let state: AppState
     private let touchBar = TouchBar()
     private var timer: Timer?
@@ -55,8 +64,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.target = self
         button.action = #selector(togglePopover)
         button.setAccessibilityLabel("Interactive AI Touchbar")
-        popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: SessionPanel(state: state))
+        // Build only on the first deliberate click. No panel appears on launch.
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            self?.hidePanel()
+        }
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53, self?.panel?.isKeyWindow == true {
+                self?.hidePanel()
+                return nil
+            }
+            return event
+        }
 
         state.onChange = { [weak self] in self?.render() }
         touchBar.onOpen = { [weak self] selected in
@@ -66,10 +84,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showPopover()
         }
         touchBar.onModeChange = { [weak self] mode in self?.state.setMode(mode) }
-        touchBar.onFallback = { [weak self] in self?.showPopover() }
         state.onShowTouchBar = { [weak self] in
-            guard let self else { return false }
-            return touchBar.showDetails()
+            self?.touchBar.showDetails() ?? false
+        }
+        state.onTestTouchBar = { [weak self] in
+            self?.touchBar.showTest() ?? false
+        }
+        touchBar.onTestConfirmed = { [weak self] route in
+            self?.state.confirmTouchBarTest(route)
         }
         state.refresh()
         state.checkConnections()
@@ -87,26 +109,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         RunLoop.main.add(usageTimer, forMode: .common)
         quotaTimer = usageTimer
         state.refreshQuotas(manual: false)
-        if state.demo { DispatchQueue.main.async { [weak self] in self?.showPopover() } }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         quotaTimer?.invalidate()
         _ = touchBar.setVisible(false)
+        if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }
+        if let localEventMonitor { NSEvent.removeMonitor(localEventMonitor) }
+        hidePanel()
     }
 
     @objc private func togglePopover() {
-        if popover.isShown { popover.performClose(nil) } else { showPopover() }
+        if panel?.isVisible == true { hidePanel() } else { showPopover() }
+    }
+
+    private func hidePanel() {
+        panel?.orderOut(nil)
     }
 
     private func showPopover() {
-        guard !popover.isShown, let button = status.button else { return }
+        guard panel?.isVisible != true, let button = status.button,
+              let window = button.window else { return }
+        // Convert the actual status-item button bounds (not a window-relative
+        // point) into the coordinate system of the display containing it.
+        let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+        guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(anchor) })
+                ?? window.screen ?? NSScreen.main else { return }
+        let frame = StatusPanelPlacement.frame(anchor: anchor, visibleFrame: screen.visibleFrame)
         state.checkConnections()
         state.refreshLoginStatus()
-        let screen = button.window?.screen ?? NSScreen.main
-        state.panelBodyHeightLimit = max(120, min(420, (screen?.visibleFrame.height ?? 650) - 185))
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        let windowPanel: StatusPanel
+        if let panel {
+            windowPanel = panel
+        } else {
+            let newPanel = StatusPanel(contentRect: frame,
+                                       styleMask: [.borderless, .nonactivatingPanel],
+                                       backing: .buffered, defer: false)
+            newPanel.isReleasedWhenClosed = false
+            newPanel.isFloatingPanel = true
+            newPanel.hidesOnDeactivate = false
+            newPanel.level = .popUpMenu
+            newPanel.hasShadow = true
+            newPanel.backgroundColor = .windowBackgroundColor
+            newPanel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            let host = NSHostingController(rootView: SessionPanel(state: state))
+            host.sizingOptions = []
+            newPanel.contentViewController = host
+            panel = newPanel
+            windowPanel = newPanel
+        }
+        windowPanel.setFrame(frame, display: true)
+        windowPanel.makeKeyAndOrderFront(nil)
     }
 
     private func render() {
@@ -128,6 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.toolTip = state.demo ? "Demo · " + description : description
         button.setAccessibilityValue(description)
 
+        touchBar.route = state.touchBarRoute
         if state.showTouchBar {
             if touchBar.setVisible(true) {
                 touchBar.update(session: focus, sessions: state.sessions, quotas: state.quotas,
@@ -172,7 +227,7 @@ final class AppState: ObservableObject {
     @Published private(set) var showTouchBar = UserDefaults.standard.object(forKey: "showTouchBar") as? Bool
         ?? TouchBar.hardwareDetected
     @Published private(set) var touchBarMessage: String?
-    @Published var panelBodyHeightLimit: CGFloat = 420
+    @Published private(set) var touchBarRoute = TouchBarRoute(rawValue: UserDefaults.standard.string(forKey: "touchBarRoute") ?? "") ?? .direct
     @Published private(set) var expandTouchBar = UserDefaults.standard.bool(forKey: "expandTouchBar")
     @Published private(set) var message: String?
     @Published private(set) var connections: [Harness: HookConfiguration] = [:]
@@ -193,6 +248,7 @@ final class AppState: ObservableObject {
     private var loadedLedger = false
     var onChange: (() -> Void)?
     var onShowTouchBar: (() -> Bool)?
+    var onTestTouchBar: (() -> Bool)?
     private let store = SessionStore()
     private var demoScenario = DemoScenario.sonnet
     private var demoUpdated = Date()
@@ -371,17 +427,42 @@ final class AppState: ObservableObject {
         onChange?()
     }
 
-    func requestTouchBar() {
+    func setTouchBarRoute(_ route: TouchBarRoute) {
+        guard touchBarRoute != route else { return }
+        touchBarRoute = route
+        UserDefaults.standard.set(route.rawValue, forKey: "touchBarRoute")
+        touchBarMessage = nil
+        onChange?()
+    }
+
+    private func enableTouchBarForRequest() {
         if !showTouchBar {
             showTouchBar = true
             UserDefaults.standard.set(true, forKey: "showTouchBar")
             onChange?()
         }
+    }
+
+    func requestTouchBar() {
+        enableTouchBarForRequest()
         guard showTouchBar, onShowTouchBar?() == true else {
-            touchBarMessage = "Touch Bar presentation API unavailable. Use the menu bar instead."
+            touchBarMessage = "This presentation method is unavailable. Try another method in the gear menu."
             return
         }
-        touchBarMessage = "Display requested. If the physical bar stays unchanged, check Keyboard → Touch Bar Settings."
+        touchBarMessage = "AI bar requested via \(touchBarRoute.title). If it stays unchanged, use Test."
+    }
+
+    func testTouchBar() {
+        enableTouchBarForRequest()
+        guard showTouchBar, onTestTouchBar?() == true else {
+            touchBarMessage = "This test method is unavailable. Choose another method in the gear menu."
+            return
+        }
+        touchBarMessage = "Look for the physical AI Touch Bar test button. Tap it to confirm, or try another presentation method."
+    }
+
+    func confirmTouchBarTest(_ route: TouchBarRoute) {
+        touchBarMessage = "Physical test confirmed via \(route.title). Tap Show to switch to the AI display."
     }
 
     func toggleTouchBarExpansion() {
@@ -502,9 +583,10 @@ struct SessionPanel: View {
     @State private var showConnections = false
 
     var body: some View {
+        GeometryReader { geometry in
         VStack(alignment: .leading, spacing: 10) {
             header
-            ScrollView {
+            ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 10) {
                     if !state.demo && (showConnections || state.sessions.isEmpty) {
                         ConnectionPanel(state: state)
@@ -529,18 +611,12 @@ struct SessionPanel: View {
                         Text(message).font(.footnote).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if let message = state.touchBarMessage {
-                        Text(message).font(.footnote).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, 5)
+                .frame(width: max(1, geometry.size.width - 36), alignment: .leading)
+                .padding(.trailing, 8)
             }
-            // Bound the whole content area rather than just the session list.
-            // The header and controls remain on screen even with connections,
-            // long messages or many sessions, including small laptop displays.
-            .frame(height: bodyHeight)
+            .frame(maxHeight: .infinity)
+            .clipped()
             Divider()
             Picker("Touch Bar view", selection: Binding(get: { state.mode }, set: state.setMode)) {
                 ForEach(TouchBarMode.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -558,6 +634,13 @@ struct SessionPanel: View {
                 if state.demo { Button("Next example", action: state.advanceDemo) }
                 Spacer()
                 Menu {
+                    Menu("Touch Bar presentation") {
+                        ForEach(TouchBarRoute.allCases, id: \.self) { route in
+                            Button((state.touchBarRoute == route ? "✓ " : "") + route.title) {
+                                state.setTouchBarRoute(route)
+                            }
+                        }
+                    }
                     Toggle("Show during new activity",
                            isOn: Binding(get: { state.expandTouchBar }, set: { _ in state.toggleTouchBarExpansion() }))
                         .disabled(!state.showTouchBar)
@@ -583,21 +666,21 @@ struct SessionPanel: View {
                 Toggle("Touch Bar", isOn: Binding(get: { state.showTouchBar }, set: { _ in state.toggleTouchBar() }))
                     .toggleStyle(.switch)
                 Spacer()
-                Button("Show Touch Bar", action: state.requestTouchBar)
+                Button("Test", action: state.testTouchBar)
+                    .help("Show a native test button on the physical Touch Bar")
+                Button("Show", action: state.requestTouchBar)
+                    .help("Show AI sessions on the Touch Bar")
             }
             .controlSize(.regular)
+            if let message = state.touchBarMessage {
+                Text(message).font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
-        .frame(width: 376)
+        .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
         .controlSize(.small)
-    }
-
-    private var bodyHeight: CGFloat {
-        let connections = !state.demo && (showConnections || state.sessions.isEmpty)
-        let messages = (state.message != nil ? 44 : 0) + (state.touchBarMessage != nil ? 44 : 0)
-        let rows = max(0, state.sessions.count - 1)
-        let base = state.sessions.isEmpty ? 210 : 350 + CGFloat(rows) * 62
-        return min(state.panelBodyHeightLimit - 25, base + CGFloat(messages) + (connections ? 240 : 0))
+        }
     }
 
     private var header: some View {

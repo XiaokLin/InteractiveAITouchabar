@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 @main
 struct SessionTests {
@@ -26,7 +27,31 @@ struct SessionTests {
         try tests.testCodexQuotaReadsTimestampNotFileModification()
         try tests.testSeenSessionsDeprioritizedAndResetOnNewTurn()
         tests.testDisplayModeCycle()
-        print("22 session and presentation tests passed.")
+        tests.testStatusPanelStaysUnderMenuBar()
+        tests.testStatusPanelFitsSecondaryAndSmallDisplays()
+        print("24 session, presentation and panel placement tests passed.")
+    }
+
+    private func testStatusPanelStaysUnderMenuBar() {
+        let visible = CGRect(x: 0, y: 60, width: 1440, height: 816)
+        let anchor = CGRect(x: 1020, y: 876, width: 28, height: 24)
+        let frame = StatusPanelPlacement.frame(anchor: anchor, visibleFrame: visible)
+        precondition(frame.midX == anchor.midX)
+        precondition(frame.maxY == visible.maxY - 6)
+        precondition(frame.height == 560 && frame.width == 390)
+        precondition(visible.contains(frame))
+    }
+
+    private func testStatusPanelFitsSecondaryAndSmallDisplays() {
+        let visible = CGRect(x: -800, y: 200, width: 800, height: 420)
+        for x in [CGFloat(-800), CGFloat(-28)] {
+            let anchor = CGRect(x: x, y: 620, width: 28, height: 24)
+            let frame = StatusPanelPlacement.frame(anchor: anchor, visibleFrame: visible)
+            precondition(visible.contains(frame))
+            precondition(frame.maxY == 614)
+            precondition(frame.minY >= visible.minY + 6)
+            precondition(frame.minX >= visible.minX + 6 && frame.maxX <= visible.maxX - 6)
+        }
     }
 
     private func testTouchBarPresentationOnEnableAndActivity() {
