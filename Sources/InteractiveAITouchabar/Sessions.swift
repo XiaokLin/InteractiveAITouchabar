@@ -48,13 +48,14 @@ enum Phase: String, Codable, Equatable {
 }
 
 enum AgentActivity: String, Codable, Equatable {
-    case thinking, editing, terminal, reading, tool
+    case thinking, editing, terminal, browser, reading, tool
 
     var label: String {
         switch self {
         case .thinking: "Thinking"
         case .editing: "Editing files"
         case .terminal: "Running command"
+        case .browser: "Browsing the web"
         case .reading: "Reading / searching"
         case .tool: "Using a tool"
         }
@@ -62,11 +63,17 @@ enum AgentActivity: String, Codable, Equatable {
 
     // Only fixed categories are retained, never command text, prompts or paths.
     static func classify(_ name: String?) -> AgentActivity {
-        switch name?.lowercased() {
-        case "edit", "write", "multiedit", "notebookedit", "apply_patch": .editing
-        case "bash", "shell", "shell_command", "exec_command", "terminal", "write_stdin": .terminal
-        case "read", "glob", "grep", "websearch", "webfetch", "search", "read_file": .reading
-        default: .tool
+        let normalized = name?.lowercased() ?? ""
+        let parts = normalized.components(separatedBy: "__")
+        if parts.contains(where: { $0 == "browser" || $0.hasPrefix("browser_") || $0 == "playwright" || $0 == "web_search" }) {
+            return .browser
+        }
+        switch normalized {
+        case "edit", "write", "multiedit", "notebookedit", "apply_patch": return .editing
+        case "bash", "shell", "shell_command", "exec_command", "terminal", "write_stdin": return .terminal
+        case "websearch", "webfetch", "web_search", "web_fetch", "browser", "browser_search": return .browser
+        case "read", "glob", "grep", "search", "read_file": return .reading
+        default: return .tool
         }
     }
 }
@@ -113,6 +120,9 @@ struct SessionEvent {
     var toolStarted = false
     var completedToolID: String? = nil
     var quota: ProviderQuota? = nil
+    var resumed = false
+    var effort: String? = nil
+    var effortObserved = false
     var time = Date()
 
     var key: String { harness.rawValue + ":" + sessionID }
@@ -135,6 +145,8 @@ struct Session: Codable, Equatable, Identifiable {
     var alertDismissed: Bool? = nil
     var activity: AgentActivity? = nil
     var acknowledgedAt: Date? = nil
+    var resumedAt: Date? = nil
+    var effort: String? = nil
 
     var needsAttention: Bool { phase == .waiting && alertDismissed != true }
     var phaseLabel: String {
@@ -328,6 +340,7 @@ struct SessionLedger: Codable {
         let newRequest = phase == .waiting && old?.phase == .waiting
             && event.requestID != nil && event.requestID != old?.requestID && old?.requestID != nil
         let samePhase = old?.phase == phase && !newRequest
+        let resolvedEffort = event.effort ?? ((event.effortObserved || modelChanged) ? nil : old?.effort)
         sessions[event.key] = Session(
             id: event.key, harness: event.harness, phase: phase,
             phaseSince: samePhase ? old?.phaseSince ?? event.time : event.time,
@@ -340,7 +353,9 @@ struct SessionLedger: Codable {
             requestID: phase == .waiting ? event.requestID ?? (samePhase ? old?.requestID : nil) : nil,
             alertDismissed: phase == .waiting && samePhase ? old?.alertDismissed : nil,
             activity: phase == .working ? event.activity ?? (samePhase ? old?.activity : nil) : nil,
-            acknowledgedAt: phase == .done && samePhase ? old?.acknowledgedAt : nil
+            acknowledgedAt: phase == .done && samePhase ? old?.acknowledgedAt : nil,
+            resumedAt: event.resumed ? event.time : old?.resumedAt,
+            effort: resolvedEffort
         )
     }
 
@@ -453,7 +468,7 @@ struct SessionStore {
 }
 
 enum DemoScenario: Int, CaseIterable {
-    case sonnet, codex, approval, thinking, reading, finished, failed
+    case sonnet, codex, approval, thinking, reading, finished, failed, browser, resume, claudeCrash
 
     var pinnedSession: String {
         switch self {
@@ -478,8 +493,13 @@ enum DemoScenario: Int, CaseIterable {
         case .failed: codexPhase = .failed
         default: codexPhase = .done
         }
-        let claudePhase: Phase = self == .codex || self == .finished || self == .failed ? .ready : .working
-        let activity: AgentActivity = self == .thinking ? .thinking : self == .reading ? .reading : .editing
+        let claudePhase: Phase
+        switch self {
+        case .codex, .finished, .failed, .resume: claudePhase = .ready
+        case .claudeCrash: claudePhase = .failed
+        default: claudePhase = .working
+        }
+        let activity: AgentActivity = self == .thinking ? .thinking : self == .reading ? .reading : self == .browser ? .browser : .editing
         return [
             Session(id: "demo:codex", harness: .codex, phase: codexPhase,
                     phaseSince: time, updated: time, model: "gpt-6.3-astra", project: "Website", destination: nil,
@@ -488,11 +508,12 @@ enum DemoScenario: Int, CaseIterable {
                                         UsageLimit(windowMinutes: 300, usedPercent: 24, resetsAt: time.addingTimeInterval(7200)),
                                         UsageLimit(windowMinutes: 10080, usedPercent: 39, resetsAt: time.addingTimeInterval(259_200))
                                       ]),
-                    startedAt: Self.startedAt, activity: self == .codex ? .terminal : nil),
+                    startedAt: Self.startedAt, activity: self == .codex ? .terminal : nil, effort: "high"),
             Session(id: "demo:claude", harness: .claude, phase: claudePhase,
                     phaseSince: time, updated: time, model: "claude-sonnet-5", project: "API", destination: nil,
                     usage: UsageStats(context: ContextStats(used: 27_400, capacity: 128_000), requestTokens: 28_032),
-                    startedAt: Self.startedAt, activity: claudePhase == .working ? activity : nil),
+                    startedAt: Self.startedAt, activity: claudePhase == .working ? activity : nil,
+                    resumedAt: self == .resume ? time : nil, effort: "high"),
             Session(id: "demo:codex-two", harness: .codex, phase: .ready, phaseSince: time, updated: time,
                     model: "gpt-6.2-sol", project: "Tests", destination: nil, startedAt: Self.startedAt),
             Session(id: "demo:claude-two", harness: .claude, phase: .done, phaseSince: time, updated: time,

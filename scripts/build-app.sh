@@ -24,8 +24,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>Interactive AI Touchbar</string>
     <key>CFBundleExecutable</key><string>InteractiveAITouchabar</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.7.1</string>
-    <key>CFBundleVersion</key><string>11</string>
+    <key>CFBundleShortVersionString</key><string>0.8.0</string>
+    <key>CFBundleVersion</key><string>12</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
@@ -36,6 +36,9 @@ cp -X NOTICE "$app/Contents/Resources/"
 cp -X scripts/hooks.py "$app/Contents/Resources/hooks.py"
 mkdir -p "$app/Contents/Resources/Logos"
 cp -X Assets/Logos/*.png "$app/Contents/Resources/Logos/"
+mkdir -p "$app/Contents/Resources/Pets"
+cp -X Assets/Pets/naiwa.png "$app/Contents/Resources/Pets/"
+cp -X Assets/Pets/NAIWA-LICENSE.txt "$app/Contents/Resources/Pets/"
 codesign --force --sign - "$app"
 if [[ -L "$target" ]]; then
     printf 'Refusing to replace symlink %s\n' "$target" >&2

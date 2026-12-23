@@ -20,6 +20,12 @@ enum Hooks {
             let log = URL(fileURLWithPath: path)
             event.usage = latestCodexUsage(at: log)
             event.quota = latestCodexQuota(at: log)
+            if let settings = latestCodexSettings(at: log),
+               event.model == nil || event.model?.split(separator: "/").last == settings.model.split(separator: "/").last {
+                event.model = event.model ?? settings.model
+                event.effort = event.effort ?? settings.effort
+                event.effortObserved = true
+            }
         }
         try? SessionStore().record(event)
     }
@@ -88,6 +94,9 @@ enum Hooks {
             toolStarted: name == "PreToolUse",
             completedToolID: ["PostToolUse", "PostToolUseFailure"].contains(name)
                 ? token(fields["tool_use_id"] ?? fields["call_id"], limit: 160, punctuation: "-_:.") : nil,
+            resumed: name == "SessionStart" && (fields["source"] as? String) == "resume",
+            effort: reportedEffort(fields),
+            effortObserved: name == "StatusLine",
             time: time
         )
     }
@@ -172,6 +181,29 @@ enum Hooks {
             return nil
         }
         return nil
+    }
+
+    private static func reportedEffort(_ fields: [String: Any]) -> String? {
+        let reasoning = fields["reasoning"] as? [String: Any]
+        let effort = fields["effort"] as? [String: Any]
+        let rawValues: [Any?] = [fields["reasoning_effort"], fields["effort_level"],
+                                fields["effortLevel"], reasoning?["effort"], effort?["level"], fields["effort"]]
+        return rawValues.lazy.compactMap { validatedEffort($0) }.first
+    }
+
+    private static func validatedEffort(_ raw: Any?) -> String? {
+        guard let value = token(raw, limit: 24, punctuation: "-_") else { return nil }
+        return value.lowercased()
+    }
+
+    // The latest actual turn's model and reasoning effort, not config defaults.
+    static func latestCodexSettings(at file: URL) -> (model: String, effort: String?)? {
+        lastLogValue(at: file) { entry in
+            guard entry["type"] as? String == "turn_context",
+                  let payload = entry["payload"] as? [String: Any],
+                  let model = modelID(payload["model"]) else { return nil }
+            return (model, reportedEffort(payload))
+        }
     }
 
     private static func modelID(_ raw: Any?) -> String? {

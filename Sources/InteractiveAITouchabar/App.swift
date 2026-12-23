@@ -129,10 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showTouchBarPanel()
         }
         touchBar.onDashboard = { [weak self] in self?.toggleTouchBarDashboard() }
-        touchBar.onModel = { [weak self] session in self?.showTouchBarPanel(model: session.id) }
-        touchBar.onDetail = { [weak self] session, detail in
-            self?.showTouchBarPanel(detail: TouchBarDetailSelection(sessionID: session.id, kind: detail))
-        }
+        touchBar.onDetail = { [weak self] _, _ in self?.showTouchBarPanel() }
         state.onShowTouchBar = { [weak self] in
             guard let self else { return false }
             foregroundProbe?.close()
